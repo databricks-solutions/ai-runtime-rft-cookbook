@@ -120,7 +120,8 @@ class Chain:
                 f"environment.unity_catalog_image={image}",
                 f"env_variables.RFT_IMAGE={self.site.get(key + '_DIGEST') or image}"]
         if overrides:   # an empty value would unset the job's RFT_SET rather than empty it
-            sets.append(f"env_variables.RFT_SET={shlex.join(overrides)}")
+            # the CLI parses an override's value as YAML; a shell-quoted list is not one YAML scalar, a JSON string is
+            sets.append(f"env_variables.RFT_SET={json.dumps(shlex.join(overrides))}")
         if self.commit:
             sets.append(f"env_variables.RFT_CODE_COMMIT={self.commit}")
         if re.search(r"^secrets:", text, re.M):

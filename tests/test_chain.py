@@ -7,6 +7,7 @@ import shlex
 import threading
 
 import pytest
+import yaml
 
 from rft_cookbook.air import chain
 from rft_cookbook.recipe import recipes_root
@@ -25,7 +26,8 @@ def answer(data: dict) -> str:
 
 class FakeAir:
     """`databricks air run` gives each job an id; `databricks air get` answers RUNNING once, then the
-    job's outcome. Both answer as `-o json` does, after a line for each override applied."""
+    job's outcome. Both answer as `-o json` does, after a line for each override applied. `run` parses
+    each override's value as YAML, as the CLI does."""
 
     def __init__(self, fail: str | None = None, statuses: dict[str, list[str]] | None = None):
         self.fail, self.statuses, self.submitted, self.next = fail, dict(statuses or {}), [], 100
@@ -37,7 +39,8 @@ class FakeAir:
         if argv[:3] == ["databricks", "air", "run"]:
             assert argv[argv.index("-o") + 1] == "json"
             given = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--override"]
-            sets = dict(s.split("=", 1) for s in given)
+            sets = {key: yaml.safe_load(value) for key, value in (s.split("=", 1) for s in given)}
+            assert all(isinstance(value, str) for value in sets.values()), sets
             stage = argv[argv.index("-f") + 1].rsplit("/", 1)[-1][:-len(".yaml")]
             with self.lock:
                 self.next += 1
@@ -85,6 +88,14 @@ def test_a_run_compared_with_another_baseline_skips_its_own_and_miles_trains_on_
                for s in air.submitted)
     assert by_stage["train"]["environment.unity_catalog_image"] == "cat.sch.miles:v1"
     assert by_stage["eval"]["environment.unity_catalog_image"] == "cat.sch.verl:v1"   # vLLM serves every export
+
+
+def test_overrides_the_shell_must_quote_reach_every_job_as_given(tmp_path):
+    # quotes in the first override must not stop the others from reaching the job
+    overrides = ["rollout.extra_args=[--log-probs-backend,fused_lm_head]", "train.seed=7", "eval.temperature=0.5"]
+    air = FakeAir()
+    make(VERL, air, tmp_path, overrides).go()
+    assert air.submitted and all(shlex.split(s["env_variables.RFT_SET"]) == overrides for s in air.submitted)
 
 
 def test_a_restart_reuses_what_succeeded_waits_for_what_runs_and_redoes_what_failed(tmp_path):
