@@ -50,6 +50,8 @@ import typer
 
 from miles.utils.external_utils import command_utils as U
 
+from rft_miles.nccl import network_env
+
 MEGATRON_MODEL_TYPE = "qwen3.6-35B-A3B"
 
 
@@ -166,6 +168,7 @@ def execute(args: ScriptArgs) -> None:
     for cache_var in ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
         if os.environ.get(cache_var):
             extra_env_vars[cache_var] = os.environ[cache_var]
+    extra_env_vars.update(network_env())   # InfiniBand nodes: NCCL's own transport, not the image's EFA plugin
     args.create_backend().execute_train(
         train_args=train_args(args),
         num_gpus_per_node=args.num_gpus_per_node,

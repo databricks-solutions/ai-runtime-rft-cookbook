@@ -1,8 +1,10 @@
 {
-  "repository": "radixark/miles",
-  "release": "main (after v0.2.0)",
-  "commit": "c6cf9c93692bc8cebdcea8188067c7e585adb3d7",
-  "tarball": "https://codeload.github.com/radixark/miles/tar.gz/c6cf9c93692bc8cebdcea8188067c7e585adb3d7",
-  "tarball_sha256": "c35df96d6415a132398cedbe77dc7e9da46298dfa6c95a4fd6b0dcc9865c5fbf",
-  "why": "the main commit (#3894) that miles' rolling reference image radixark/miles:dev-202612182027 was built from; frameworks/miles/image is that image on the AI Runtime base and checks the commit"
+  "repository": "mshtelma/miles",
+  "release": "main (after v0.2.0) and one commit",
+  "commit": "56345af938586476ee703f0e62e77b249b5ced4a",
+  "tarball": "https://codeload.github.com/mshtelma/miles/tar.gz/56345af938586476ee703f0e62e77b249b5ced4a",
+  "tarball_sha256": "98bd56c64dec6518e04f3f5ed85692e96a92626c82959457d71363bc1ec5ce05",
+  "reference_commit": "c6cf9c93692bc8cebdcea8188067c7e585adb3d7",
+  "conversion_commit": "c6cf9c93692bc8cebdcea8188067c7e585adb3d7",
+  "why": "radixark/miles main at c6cf9c9, which miles' reference image radixark/miles:dev-202612182027 was built from (frameworks/miles/image is that image on the AI Runtime base and checks the commit), and one commit on the fork's branch inkling2-small-h100 that lets --log-probs-backend fused_lm_head take Inkling 2's native-LoRA output layer. That commit does not touch the converter, so c6cf9c9's torch_dist conversions serve it."
 }

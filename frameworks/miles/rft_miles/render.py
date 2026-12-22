@@ -1,21 +1,9 @@
-"""Resolve a miles recipe into the files one run needs. The launcher does this at the start of
-every job (rft_miles.launch); nothing is written to the repository:
+"""Resolve a miles recipe into the files one run needs: recipe.yaml, plan.json and miles.json. The launcher
+does this at the start of every job (rft_miles.launch); nothing is written to the repository.
 
-    recipe.yaml   the resolved recipe (with its hash)
-    plan.json     every durable path of the run (rft_cookbook.air.jobs.plan)
-    miles.json    upstream's model launcher, its own options and the arguments the cookbook adds
-
-Training runs a launcher for the model (`model.launcher`): upstream's, under the pinned miles
-source (e.g. scripts/run_glm5_3_flash.py, which knows the model's parallel layout, SGLang and
-offload settings), or the cookbook's own under `rft_miles/launchers/` where upstream's cannot be
-used as it is. The cookbook adds its hooks through the launcher's `--extra-args`: the prompts, the
-agent function on session server v2 and its message matcher (rft_miles.session), the reward and
-post-save hooks, the checkpoint directory, the recipe's batch sizes and its algorithm settings. A flag given again in `--extra-args`
-replaces the launcher's own.
-
-The stages that do not train (`SERVING_STAGES`, rft_cookbook.air.stages) run the same way for
-every framework; evaluation serves the checkpoint with vLLM from the verl image, so a miles run
-and a verl run of one model are evaluated alike and can share a baseline (`eval.baseline_run`).
+Training runs the model's launcher (`model.launcher`), with the cookbook's hooks added through its
+`--extra-args`; a flag given there replaces the launcher's own. A LoRA recipe saves its adapters on
+node-local disk and publishes each save as a copy (rft_miles.checkpoint).
 """
 from __future__ import annotations
 
@@ -45,19 +33,37 @@ POSTPROCESS = "rft_miles.attest.postprocess"   # miles' default, then each sampl
 POST_SAVE = "rft_miles.checkpoint.publish"
 DIAGNOSTICS = "rft_miles.diagnostics.before_train_step"
 HF_DIR = "hf"   # a bundle's Hugging Face weights (train.save_hf), next to Megatron's
+CHECKPOINT_LOCATIONS = ("volume", "local")   # where miles saves: the run's checkpoints, or node-local disk
 LOCK = json.loads((Path(__file__).with_name("miles.lock.json")).read_text())   # the pinned upstream miles
+
+
+def conversion_commit() -> str:
+    """The commit whose torch_dist conversions the pin loads: the lock's conversion_commit, else the pinned commit."""
+    # a fork that leaves upstream's converter as it is converts to the same format, so its conversions serve
+    return LOCK.get("conversion_commit") or LOCK["commit"]
+
+
+def lora_rank(recipe: dict[str, Any]) -> int:
+    """`train.lora_rank`; 0 for a full-model recipe."""
+    return int((recipe.get("train") or {}).get("lora_rank") or 0)
+
+
+def checkpoint_location(recipe: dict[str, Any]) -> str:
+    return (recipe.get("checkpoint") or {}).get("location") or "volume"
 
 
 def stage_job(recipe: dict[str, Any], stage: str) -> dict[str, Any]:
     """The image, compute and timeout of a stage's job: training takes every node, model staging
-    and evaluation one node, the other stages one A10."""
+    `compute.stage_nodes` (one unless the conversion needs more GPUs' memory), evaluation one node,
+    the other stages one A10."""
     compute, ev = recipe["compute"], recipe.get("eval") or {}
     image = "<verl-image>" if stage in SERVING_STAGES else "<miles-image>"
     if stage == "train":
         accelerator, nodes = compute["accelerator"], int(compute["nodes"])
         timeout = compute.get("train_timeout_minutes", compute["timeout_minutes"])
     elif stage == "stage_model":
-        accelerator, nodes, timeout = compute["accelerator"], 1, compute["timeout_minutes"]
+        accelerator, nodes = compute["accelerator"], int(compute.get("stage_nodes") or 1)
+        timeout = compute["timeout_minutes"]
     elif stage in SERVING_STAGES:
         accelerator, nodes = ev.get("accelerator", compute["accelerator"]), 1
         timeout = ev.get("timeout_minutes", compute["timeout_minutes"])
@@ -81,6 +87,8 @@ def check(recipe: dict[str, Any]) -> None:
         raise ValueError(f"unknown accelerator {compute['accelerator']!r}")
     if int(compute["nodes"]) < 1:
         raise ValueError("compute.nodes must be at least 1")
+    if not 1 <= int(compute.get("stage_nodes") or 1) <= int(compute["nodes"]):
+        raise ValueError("compute.stage_nodes converts the model on some of the training nodes: 1 to compute.nodes")
     for stage in set(recipe["stages"]) & SERVING_STAGES:
         if not recipe.get("eval"):
             raise ValueError(f"stage {stage} needs an eval section")
@@ -95,6 +103,16 @@ def check(recipe: dict[str, Any]) -> None:
     if source and not (source.get("id") and re.fullmatch(r"[0-9a-f]{40}", str(source.get("revision", "")))
                        and source.get("files")):
         raise ValueError("model.processor_from needs an id, a 40-hex revision and its files")
+    location = checkpoint_location(recipe)
+    if location not in CHECKPOINT_LOCATIONS:
+        raise ValueError(f"checkpoint.location must be one of {', '.join(CHECKPOINT_LOCATIONS)}, not {location!r}")
+    if lora_rank(recipe) < 0:
+        raise ValueError("train.lora_rank must be positive, or null for a full-model recipe")
+    if lora_rank(recipe) and location != "local":
+        raise ValueError("a LoRA recipe saves on node-local disk (checkpoint.location: local): miles commits each "
+                         "adapter directory by swapping a symlink")
+    if lora_rank(recipe) and train.get("save_hf"):
+        raise ValueError("train.save_hf exports full Hugging Face weights; a LoRA run saves adapters only")
 
 
 # recipe train settings -> miles flags; a setting the recipe leaves null keeps the launcher's value
@@ -118,7 +136,11 @@ def miles_args(recipe: dict[str, Any], paths: dict[str, Any], task=None) -> list
             # a request field the client leaves out takes OpenAI's default, never the model's own
             # generation_config.json (GLM-5.3-Flash: top_p 0.95; Qwen3.6: top_k 20)
             "--sglang-sampling-defaults", "openai",
-            "--load", paths["checkpoints"], "--save", paths["checkpoints"], "--save-interval", str(t["save_interval"]),
+            # a full model resumes from the run's checkpoints (--load); a LoRA run's --load is its frozen base,
+            # which the launcher names, and its adapters resume from --lora-adapter-path (rft_miles.launch)
+            *(["--save", paths["local_checkpoints"]] if lora_rank(recipe) else
+              ["--load", paths["checkpoints"], "--save", paths["checkpoints"]]),
+            "--save-interval", str(t["save_interval"]),
             # a resume keeps the learning-rate schedule it saved: a run resumed to more rollouts would
             # otherwise fail Megatron's check that the two agree on the number of iterations
             "--use-checkpoint-opt-param-scheduler",
@@ -159,9 +181,12 @@ def resolve_run(ref: str, *, site: dict[str, Any], run_id: str, overrides: list[
     local = paths["local_dir"]
     paths.update({
         # converted by the pinned miles' converter: <megatron_type>_torch_dist inside, as upstream names it
-        "megatron_dir": f"{paths['model_dir']}-megatron-{LOCK['commit'][:12]}",
+        "megatron_dir": f"{paths['model_dir']}-megatron-{conversion_commit()[:12]}",
         "local_hf": f"{local}/models/{Path(paths['model_dir']).name}",
         "local_megatron": f"{local}/models/{Path(paths['model_dir']).name}-megatron",
+        # checkpoint.location local: miles' --save on this node, and the published save a resume restores
+        "local_checkpoints": f"{local}/train/checkpoints",
+        "resume_dir": f"{local}/train/resume",
         # model.processor_from, staged without weights (as a judge's tokenizer is)
         "processor_dir": (f"{Path(paths['model_dir']).parent}/{source['id'].split('/')[-1]}@{source['revision'][:12]}-tokenizer"
                           if (source := m.get("processor_from")) else None),
@@ -181,6 +206,10 @@ def resolve_run(ref: str, *, site: dict[str, Any], run_id: str, overrides: list[
                     "--train-offload-dir", f"{local}/train_offload", "--run-id", run_id],
         "extra_args": miles_args(recipe, paths, task),
     }
+    if lora_rank(recipe):   # the launcher's options: it sizes the engines' adapter slots by the rank as well
+        launcher["options"] += ["--lora-rank", str(lora_rank(recipe))]
+        if t.get("lora_alpha") is not None:
+            launcher["options"] += ["--lora-alpha", str(t["lora_alpha"])]
     out.mkdir(parents=True, exist_ok=True)
     (out / "recipe.yaml").write_text(yaml.safe_dump(recipe, sort_keys=False))
     (out / "plan.json").write_text(json.dumps(paths, indent=1, sort_keys=True))

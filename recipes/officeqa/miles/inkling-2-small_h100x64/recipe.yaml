@@ -1,0 +1,87 @@
+# OfficeQA with Inkling 2 Small on miles: LoRA on 8 nodes of 8 H100s, served as adapters.
+# Uses the Qwen recipes' task, judge and strict sandbox, and the math recipe's setup for the model. Each
+# trajectory spans 32 GPUs (context parallelism): a GPU holds at most 3,072 tokens of it, so the 98,304-token
+# context is 32 x 3,072. With a whole trajectory on each GPU, the GPU holding the most-routed experts runs out
+# of memory.
+extends: agentic/miles
+description: OfficeQA on miles, Inkling 2 Small LoRA as adapters, 8 nodes of 8 H100s, 98k context (trial).
+task: officeqa
+stages: [prep, stage_model, stage_judge, calibrate, train]
+
+model:
+  id: thinkingmachines/Inkling-2-Small
+  revision: 885d78bfca61a7e9a498e33cfa7ad35850533b8c
+  launcher: rft_miles/launchers/inkling2_small.py   # as recipes/math/miles/inkling-2-small_h100x32
+  model_name: Inkling2
+  megatron_type: inkling2
+  # converted as the math recipe's, on 4 nodes (compute.stage_nodes); the 64-GPU trainer reshards it on load
+  convert_args: >-
+    --tensor-model-parallel-size 1 --pipeline-model-parallel-size 1 --context-parallel-size 1
+    --expert-model-parallel-size 32 --expert-tensor-parallel-size 1
+  tool_parser: inkling2
+  reasoning_parser: inkling
+  tito_model: inkling
+  sglang_module: sglang.srt.models.inkling2
+
+data:
+  max_prompt_tokens: 2048             # the OfficeQA recipes' data: one prepared copy serves them all
+
+agent: {}                             # the task's budgets: with the 2,048-token prompt, a 98,304-token context
+
+scoring:
+  sandbox: strict
+  compute: {timeout_s: 15, mem_mb: 4096}
+  judge:
+    id: glm-5.3-flash-hosted-support-v1
+    provider: databricks
+    models: [system.ai.glm-5-3-flash]
+    tokenizer: {id: zai-org/GLM-5.3-Flash, revision: eb9eb208eb0d988989d07a6a12d0fdeb5f52574a}
+    max_model_len: 65536
+    max_tokens: 4096
+    timeout_s: 180
+    retries: 2
+    deadline_s: 600
+    reasoning_effort: low
+    concurrency: 16
+
+train:
+  num_rollout: 2
+  rollout_batch_size: 8        # an update's 64 samples over 2 data-parallel groups of 32 GPUs
+  n_samples_per_prompt: 8      # upstream's GRPO group
+  temperature: 1.0
+  lr: 5.0e-5                   # upstream's validated LoRA learning rate
+  lora_rank: 32
+  lora_alpha: 32
+  save_interval: 2             # one save, after the last rollout
+  save_hf: false
+  seed: 42
+  max_consecutive_exclusions: 32
+
+rollout:
+  request_timeout_s: 600
+  extra_args:
+    # The engine's context holds a whole trajectory, with room for one more turn.
+    - --sglang-context-length
+    - "102400"
+    # Each trajectory over 32 GPUs in miles' all-gather layout (Inkling 2 rejects the zigzag one): one per micro-batch.
+    - --context-parallel-size
+    - "32"
+    - --allgather-cp
+    - --max-tokens-per-gpu
+    - "3072"
+    # Log-probs through miles' tiled op: a GPU never builds its full FP32 logits.
+    - --log-probs-backend
+    - fused_lm_head
+    - --log-probs-chunk-size
+    - "1024"
+
+checkpoint:
+  location: local              # every node saves its ranks' adapter shards; each save is published from all
+  hash_files: false
+
+compute:
+  nodes: 8
+  stage_nodes: 4               # the BF16 conversion needs 32 GPUs' memory (model.convert_args)
+  accelerator: GPU_8xH100
+  timeout_minutes: 480         # stage_model: download, multi-node conversion to BF16 on the volume
+  train_timeout_minutes: 600

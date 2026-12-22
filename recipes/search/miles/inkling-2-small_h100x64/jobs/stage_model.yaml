@@ -1,0 +1,25 @@
+# Agentic search on miles, Inkling 2 Small: stage the model and convert it to Megatron torch_dist (4 nodes of 8 H100s).
+# Submit with the run id, volume root and image filled in: see README.md, "Running a recipe".
+experiment_name: rft-search-miles-ink2s-stage_model
+compute:
+  num_accelerators: 32
+  accelerator_type: GPU_8xH100
+environment:
+  unity_catalog_image: <miles-image>
+code_source:
+  root_path: ../../../../..
+  include_paths: [pyproject.toml, README.md, src, frameworks, recipes]
+env_variables:
+  RFT_RECIPE: search/miles/inkling-2-small_h100x64
+  RFT_RUN_ID: <run-id>
+  RFT_VOLUME_ROOT: <volume-root>
+  RFT_SET: ""                 # recipe overrides, e.g. "train.num_rollout=4"
+  TOKENIZERS_PARALLELISM: "false"
+  HF_HOME: /tmp/hf
+  HF_HUB_DISABLE_XET: "1"
+  RAY_TEMP_DIR: /tmp/ray
+secrets:
+  HF_TOKEN: secret_scope/hf_token   # fill in: <scope>/<key> of a Databricks secret
+max_retries: 0
+timeout_minutes: 480
+command: bash ${CODE_SOURCE_PATH}/frameworks/miles/launch/node.sh stage_model

@@ -1,8 +1,8 @@
 # Training with miles
 
 The `rft_miles` adapter runs cookbook tasks on [miles](https://github.com/radixark/miles).
-It uses miles' extension hooks rather than a framework fork. See the
-[tested recipes](../../README.md#tested-recipes) to choose a model and GPU layout.
+It uses miles' extension hooks. The pinned source is upstream main plus one commit on a fork (see the
+source pin below). See the [tested recipes](../../README.md#tested-recipes) to choose a model and GPU layout.
 
 ## Supported configurations
 
@@ -11,12 +11,22 @@ the session server, which captures tokens and log-probabilities for training.
 
 - **Qwen3.6-35B-A3B:** separate training and rollout nodes, using `train_async.py`.
 - **GLM-5.3-Flash:** upstream model launchers, with training and serving on shared GPUs.
+- **Inkling 2 Small:** LoRA adapters on a frozen base, on 4 or 8 nodes of 8 H100s, with training
+  and serving on shared GPUs. Each node's engine serves the release's NVFP4 / MXFP8 experts with
+  the BF16 adapters beside them, as upstream does.
 - **Multiple nodes:** one Ray cluster; every node has a local model copy and, where needed,
   a local tool service.
 
 The source revision and download hash are pinned in
 [`miles.lock.json`](rft_miles/miles.lock.json). Job startup verifies the source archive and
 installs it in editable mode because the upstream launchers need scripts beside the package.
+The pin is upstream main at c6cf9c9 and one commit on top of it, on the fork
+`mshtelma/miles`. It lets `--log-probs-backend fused_lm_head` take a native-LoRA
+output layer when sequence parallelism is off, and names in Inkling 2's model the output
+hook that the tiled op checks for.
+- `reference_commit` names the upstream commit the image is built from.
+- `conversion_commit` names the commit whose BF16 conversions the pin loads. A fork commit that
+  leaves the converter alone therefore does not convert the model again.
 
 ## Building the image
 
@@ -88,6 +98,24 @@ optimizer, loss, parallelism, and training budget. It disables MTP training, spe
 and **MoE load-balancing loss**. Keep that loss disabled when reproducing the comparison.
 Upstream launchers are used for the GLM configurations.
 
+The [Inkling 2 Small launcher](rft_miles/launchers/inkling2_small.py) follows upstream's LoRA
+recipe for the model: experts over all GPUs, attention at TP1, rank-32 adapters, a truncated
+importance-sampling correction, and routing replay. It loads the frozen base as the reference
+checkpoint, so a run resumed from a published adapter also restores the adapter's optimizer state.
+Upstream targets B300s; on H100s the trainer's BF16 base (about 1.19 TB) needs 32 GPUs, and so
+does its conversion to torch_dist: the recipes convert on their 4 training nodes
+(`compute.stage_nodes`), writing to the volume, because one node's GPUs cannot hold the weights.
+
+The engines keep the release's quantized base and add the BF16 adapters: each sync carries the
+adapters only, and nothing is rounded.
+
+A LoRA recipe (`train.lora_rank`) saves on node-local disk (`checkpoint.location: local`), because
+miles commits each adapter directory by swapping a symlink, which a volume does not support. On
+several nodes each node's disk holds only its own ranks' shards, so the post-save hook (on rank 0)
+has every node copy what it holds into the save's directory on the volume, then publishes it in
+place, with miles' rollout-side state for the same rollout. A resumed run restores the newest copy
+on every node for `--lora-adapter-path`.
+
 ## Known limitations
 
 - **Training shutdown can be reported as a failure.** A checkpoint may be published and node
@@ -101,6 +129,20 @@ Upstream launchers are used for the GLM configurations.
   attestations live under `<episode dir>/attestations`, linked by episode ID.
 - **Startup needs the pinned source archive.** An unavailable archive or a hash mismatch stops
   the job before training.
+- **Inkling 2 Small trains LoRA adapters only.** The engines serve them beside the release's quantized
+  base, as upstream does.
+- **The multi-turn Inkling 2 recipes split each trajectory over several GPUs.** The search recipes use
+  context parallelism over 4 GPUs, the OfficeQA recipe over 32, in miles' all-gather layout
+  (`--allgather-cp`). With a whole trajectory on each GPU, the GPU holding the most-routed experts
+  runs out of memory: every expert takes tokens from every data-parallel rank, so adding GPUs sends
+  that GPU more tokens, not fewer. A cut answer loses its reward (rft_miles.attest), so a recipe's
+  context must hold the episodes it trains on; a longer context needs more GPUs per trajectory to keep
+  each GPU's memory about the same.
+- **An Inkling 2 node needs about 2 TB of local disk** for its copies of the model and its BF16
+  conversion, and the trainer's offloaded base.
+- **The token counter slightly overestimates Inkling 2 tool turns.** The model's Hugging Face template
+  names the tool on tool-result headers and adds a generation prefix; the session server renders
+  neither. Episodes therefore stop a few tokens early per tool call, never late.
 
 ## Diagnosing shutdown
 

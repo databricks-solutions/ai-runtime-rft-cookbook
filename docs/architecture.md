@@ -138,7 +138,7 @@ budget is also left undecided.
 | Adapter | Episode driver | Training layout | Checkpoint integration |
 |---|---|---|---|
 | [verl](../frameworks/verl/README.md) | Native `ToolAgentLoop` subclass | V1 `separate_async`, with separate trainer and vLLM pools | Post-save callback |
-| [miles](../frameworks/miles/README.md) | Chat harness through session server v2 | Model-specific launcher; Qwen uses separate trainer and SGLang pools | Megatron post-save hook |
+| [miles](../frameworks/miles/README.md) | Chat harness through session server v2 | Model-specific launcher; Qwen uses separate trainer and SGLang pools; Inkling 2 Small trains LoRA adapters, served beside the quantized base | Megatron post-save hook |
 
 All exported models are evaluated through the same vLLM harness. Cross-framework comparisons
 therefore share the evaluation implementation, not the training rollout engine.
@@ -154,9 +154,14 @@ ones save locally and copy the completed bundle.
 
 | | verl | miles |
 |---|---|---|
-| Directory | `global_step_N/` | `iter_N/` |
+| Directory | `global_step_N/` | `iter_N/`; a LoRA run's adapters in `iter_N/adapter/` |
 | Save interval | `train.save_freq` | `train.save_interval` |
-| Resume option | `trainer.resume_mode=resume_path` | `--load` |
+| Resume option | `trainer.resume_mode=resume_path` | `--load`; a LoRA run restores its newest adapter for `--lora-adapter-path` |
+
+A miles LoRA run saves on node-local disk, because miles commits each adapter directory by swapping
+a symlink. On several nodes each node holds its own ranks' shards: the save hook has every node copy
+what it holds to the volume, along with miles' rollout-side state for that rollout (`rollout/N`),
+which a resume reads beside the adapter, and a resume restores the bundle on every node.
 
 The export stage checks the Hugging Face weights. Retention keeps the newest `checkpoint.keep`
 bundles and protects the newest bundle with complete exportable weights. A 35B checkpoint is

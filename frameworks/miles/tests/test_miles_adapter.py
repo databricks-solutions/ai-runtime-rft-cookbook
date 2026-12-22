@@ -17,7 +17,7 @@ from rft_cookbook.air.jobs import JOB_ENV, SNAPSHOT_PATHS, data_key
 from rft_cookbook.checkpoints import CheckpointStore
 from rft_cookbook.recipe import load_recipe, recipes_root
 from rft_miles import agent, checkpoint, reward
-from rft_miles.render import GPUS_PER_NODE, LAUNCHER, resolve_run, stage_job
+from rft_miles.render import LAUNCHER, conversion_commit, resolve_run, stage_job
 
 SITE = {"volume_root": "/Volumes/cat/sch/vol/rft"}
 RECIPE = "math/miles/glm-5.3-flash_b300x32"
@@ -69,7 +69,7 @@ def test_the_cookbook_hooks_ride_on_upstreams_launcher(tmp_path):
     # the math quickstart's prepared data serves this recipe too
     quickstart = load_recipe("math/verl/qwen3.5-2b_h100x8")
     assert plan["data_dir"].rsplit("/", 1)[1] == data_key(quickstart, plan["task_version"])
-    assert plan["megatron_dir"] == plan["model_dir"] + "-megatron-" + plan["miles_commit"][:12]
+    assert plan["megatron_dir"] == plan["model_dir"] + "-megatron-" + conversion_commit()[:12]
 
 
 @pytest.mark.parametrize("override,message", [("compute.nodes=0", "at least 1"),
@@ -192,9 +192,91 @@ def test_the_cookbook_launcher_trains_no_mtp_and_matches_verls_algorithm(monkeyp
     assert train.split()[-2:] == ["--lr", "2e-6"]   # the cookbook's --extra-args come last and win
     launched = {}
     module.ScriptArgs.create_backend = lambda self: SimpleNamespace(execute_train=lambda **kw: launched.update(kw))
+    monkeypatch.setattr(module, "network_env", lambda: {"NCCL_NET": "IB"})   # an InfiniBand node
     module.execute(args)
     assert launched["train_script"] == "train_async.py"   # the next rollout generates while one trains
+    assert launched["extra_env_vars"]["NCCL_NET"] == "IB"
     assert ADAPTER_OPTIONS <= {f.name for f in dataclasses.fields(module.ScriptArgs)}   # all the adapter passes
+
+
+COOKBOOK_LAUNCHED = sorted(ref for p in recipes_root().glob("*/miles/*/recipe.yaml")
+                           if load_recipe(ref := str(p.parent.relative_to(recipes_root())))["model"]["launcher"]
+                           .startswith("rft_miles/"))
+
+
+@pytest.mark.parametrize("ref", COOKBOOK_LAUNCHED)
+def test_every_update_splits_evenly_over_the_trainers_data_parallel_ranks(monkeypatch, tmp_path, ref):
+    """Megatron refuses a global batch its data-parallel ranks cannot share equally, once the GPUs are up. The
+    batch is the recipe's and the layout the launcher's, with any flag the recipe gives again (its extra args
+    come last and replace the launcher's), so only the two together show it (32 ranks, 16 samples)."""
+    import dataclasses
+    import math
+
+    module = _cookbook_launcher(monkeypatch, ref)
+    launcher = json.loads((resolve_run(ref, site=SITE, run_id="dp-test-01", out=tmp_path / "run")
+                           / "miles.json").read_text())
+    fields = {f.name: f.type for f in dataclasses.fields(module.ScriptArgs)}
+    options = {flag[2:].replace("-", "_"): value
+               for flag, value in zip(launcher["options"][::2], launcher["options"][1::2])}
+    trainer = _flags(module.train_args(module.ScriptArgs(**{k: fields[k](v) for k, v in options.items()})).split())
+    trainer |= _flags(launcher["extra_args"])
+    ranks =int(trainer["--actor-num-nodes"]) * int(trainer["--actor-num-gpus-per-node"])
+    model_parallel = math.prod(int(trainer[f"--{kind}-parallel-size"])
+                               for kind in ("tensor-model", "pipeline-model", "context"))
+    data_parallel, rest = divmod(ranks, model_parallel)
+    batch = int(_flags(launcher["extra_args"])["--global-batch-size"])
+    assert rest == 0 and batch % data_parallel == 0, f"{batch} samples an update over {data_parallel} ranks"
+
+
+INKLING = ("math/miles/inkling-2-small_h100x32", "officeqa/miles/inkling-2-small_h100x64",
+           "search/miles/inkling-2-small_h100x64", "search/miles/inkling-2-small_h100x32")
+
+
+@pytest.mark.parametrize("ref,context,nodes,cp,backend", [(INKLING[0], "5120", "4", 1, None),
+                                                          (INKLING[1], "98304", "8", 32, "fused_lm_head"),
+                                                          (INKLING[2], "12288", "8", 4, None),
+                                                          (INKLING[3], "12288", "4", 4, "fused_lm_head")])
+def test_inkling_trains_lora_on_h100_nodes_and_saves_on_local_disk(tmp_path, ref, context, nodes, cp, backend):
+    from rft_miles.render import launcher_path
+
+    # on the pinned miles as it is: adapter serving needs nothing upstream lacks
+    out = resolve_run(ref, site=SITE, run_id="ink-test-01", overrides=[], out=tmp_path / "run")
+    plan, launcher = json.loads((out / "plan.json").read_text()), json.loads((out / "miles.json").read_text())
+    recipe = yaml.safe_load((out / "recipe.yaml").read_text())
+    assert launcher_path(recipe, Path("/miles")).name == "inkling2_small.py"   # the cookbook's own launcher
+    options = dict(zip(launcher["options"][::2], launcher["options"][1::2]))
+    assert (options["--model-name"], options["--num-nodes"], options["--num-gpus-per-node"]) == ("Inkling2", nodes, "8")
+    assert (options["--lora-rank"], options["--lora-alpha"]) == ("32", "32")
+    flags = _flags(launcher["extra_args"])
+    # the frozen base is the launcher's to load; the adapters save on this node and are published as copies
+    assert "--load" not in flags and flags["--save"] == plan["local_checkpoints"]
+    assert plan["local_checkpoints"].startswith(plan["local_dir"]) and plan["resume_dir"].startswith(plan["local_dir"])
+    assert flags["--use-checkpoint-opt-param-scheduler"] is True   # a resume to more rollouts keeps its schedule
+    assert flags["--tito-model"] == flags["--sglang-reasoning-parser"] == "inkling"
+    # SGLang's Inkling 2 parser, as miles' launcher gets by default
+    assert flags["--sglang-tool-call-parser"] == "inkling2"
+    assert flags["--lr"] == "5e-05" and "--check-lora-weight-equal" not in flags   # adapter serving's (launcher)
+    assert flags["--max-seq-len"] == context
+    if cp > 1:   # a multi-turn trajectory over several GPUs, in the all-gather layout Inkling 2 takes
+        assert int(flags["--context-parallel-size"]) == cp and flags["--allgather-cp"] is True
+        # one trajectory a micro-batch (miles' budget: --max-tokens-per-gpu times the CP size), and an engine
+        # context that holds it with room for one more turn
+        assert int(flags["--max-tokens-per-gpu"]) * cp == int(context) < int(flags["--sglang-context-length"])
+        # a GPU holds 3,072 tokens of a trajectory, at any context
+        assert flags["--max-tokens-per-gpu"] == "3072"
+        # beside a GPU's FP32 logits, their log-softmax a chunk of rows at a time
+        assert flags["--log-probs-chunk-size"] == "1024"
+    else:
+        assert "--context-parallel-size" not in flags   # the launcher's CP 1: a math episode fits a GPU
+    # whole logits, or miles' tiled op where a recipe asks for it: the pinned fork lets it take the adapted output
+    # layer, which native Inkling 2 LoRA keeps in upstream's layout (miles' registry: fixed_targets)
+    assert flags.get("--log-probs-backend") == backend and "--target-modules" not in flags
+    # the conversion takes 4 nodes, whose 32 GPUs hold the BF16 weights; a 64-GPU trainer reshards it on load
+    assert recipe["compute"]["stage_nodes"] == 4 and recipe["compute"]["nodes"] == int(nodes)
+    # the shared data and the conversion of the pinned miles, as every miles recipe
+    assert plan["megatron_dir"] == plan["model_dir"] + "-megatron-" + conversion_commit()[:12]
+
+
 def test_the_lock_fetches_the_commit_it_pins():
     from rft_miles.render import LOCK
 
@@ -202,6 +284,203 @@ def test_the_lock_fetches_the_commit_it_pins():
     assert len(LOCK["tarball_sha256"]) == 64 and len(LOCK["commit"]) == 40
 
 
+def test_a_fork_commit_loads_the_conversions_of_the_upstream_commit_it_names(monkeypatch, tmp_path):
+    """A fork's commit that leaves upstream's converter as it is loads the torch_dist conversions of the commit
+    it names (miles.lock.json conversion_commit), so re-pinning it does not convert the model again; a pin
+    without the field keys them by its own commit. The job still runs the pinned source."""
+    from rft_miles import render
+
+    def plan(name):
+        out = resolve_run(INKLING[0], site=SITE, run_id="lock-test-01", overrides=[], out=tmp_path / name)
+        return json.loads((out / "plan.json").read_text())
+
+    monkeypatch.setitem(render.LOCK, "commit", "f" * 40)
+    monkeypatch.setitem(render.LOCK, "conversion_commit", "c" * 40)
+    fork = plan("fork")
+    assert fork["megatron_dir"].endswith("-megatron-" + "c" * 12) and fork["miles_commit"] == "f" * 40
+    monkeypatch.delitem(render.LOCK, "conversion_commit")
+    assert plan("own")["megatron_dir"].endswith("-megatron-" + "f" * 12)
+
+
+@pytest.mark.parametrize("overrides,message", [(["checkpoint.location=volume"], "node-local disk"),
+                                               (["train.save_hf=true"], "adapters only"),
+                                               (["train.lora_rank=-1"], "positive"),
+                                               (["compute.stage_nodes=5"], "stage_nodes")])
+def test_a_lora_recipe_saves_locally(tmp_path, overrides, message):
+    with pytest.raises(ValueError, match=message):
+        resolve_run(INKLING[0], site=SITE, run_id="ink-test-02", overrides=overrides, out=tmp_path / "run")
+
+
+def test_a_checkpoint_location_is_volume_or_local(tmp_path):
+    with pytest.raises(ValueError, match="checkpoint.location"):
+        resolve(tmp_path, ["checkpoint.location=elsewhere"])
+    _, plan, launcher = resolve(tmp_path / "volume")   # a full model saves where it resumes from
+    flags = _flags(launcher["extra_args"])
+    assert flags["--save"] == flags["--load"] == plan["checkpoints"] and "--lora-rank" not in launcher["options"]
+
+
+def test_the_inkling_launcher_trains_lora_in_upstreams_layout(monkeypatch):
+    """Against a stand-in for miles' command_utils: the train arguments the Inkling launcher builds."""
+    import dataclasses
+
+    module = _cookbook_launcher(monkeypatch, INKLING[0])
+    args = module.ScriptArgs(hf_checkpoint="/hf", ckpt_dir="/ckpt", train_offload_dir="/local/offload", lora_rank=32,
+                             extra_args="--lr 1e-5")
+    train = module.train_args(args)
+    flags = _flags(train.split())
+    # the base loads as the reference checkpoint: miles then loads it without optimizer state, and a resumed
+    # adapter (--lora-adapter-path) restores its own optimizer state, which --no-load-optim would drop
+    assert flags["--ref-load"] == "/ckpt/inkling2_torch_dist" and flags["--hf-checkpoint"] == "/hf"
+    assert "--load" not in flags and "--no-load-optim" not in flags and "--finetune" not in flags
+    assert flags["--megatron-to-hf-mode"] == "raw"
+    # experts over every GPU, attention at TP1 and without context parallelism
+    assert (flags["--tensor-model-parallel-size"], flags["--context-parallel-size"],
+            flags["--expert-model-parallel-size"]) == ("1", "1", "8")
+    assert (flags["--lora-rank"], flags["--sglang-max-lora-rank"], flags["--lora-alpha"]) == ("32", "32", "32")
+    # adapter serving (the default): the engines keep their quantized base and check the trainer's adapters
+    assert flags["--lora-base-cpu-backup"] is True and flags["--experts-shared-outer-loras"] is True
+    assert flags["--check-lora-weight-equal"] is True
+    # H100: the experts take most of an engine GPU, and the trainer's batches are smaller than on B300s
+    assert (flags["--sglang-mem-fraction-static"], flags["--max-tokens-per-gpu"]) == ("0.85", "6144")
+    assert flags["--use-tis"] is True and flags["--use-rollout-routing-replay"] is True
+    assert flags["--colocate"] is True and flags["--rollout-num-gpus-per-engine"] == flags["--sglang-ep-size"] == "8"
+    assert (flags["--offload-train-target"], flags["--offload-train-disk-dir"]) == ("disk", "/local/offload")
+    assert (flags["--weight-decay"], flags["--adam-beta2"]) == ("0.1", "0.98")
+    assert train.split()[-2:] == ["--lr", "1e-5"]   # the cookbook's --extra-args come last and win
+    # stage_model converts in the trainer's layout, on the training nodes
+    convert = load_recipe(INKLING[0])["model"]["convert_args"].split()
+    assert convert == module.parallel_args(module.ScriptArgs(num_nodes=4, num_gpus_per_node=8)).split()
+    with pytest.raises(SystemExit, match="LoRA only"):
+        module.train_args(module.ScriptArgs())
+    launched = {}
+    module.ScriptArgs.create_backend = lambda self: SimpleNamespace(execute_train=lambda **kw: launched.update(kw))
+    module.execute(args)
+    assert launched["megatron_model_type"] == "inkling2" and "train_script" not in launched   # upstream's train.py
+    assert "NCCL_CUMEM_ENABLE" not in launched["extra_env_vars"]
+    module.execute(module.ScriptArgs(num_nodes=2, lora_rank=32))
+    assert launched["extra_env_vars"]["NCCL_CUMEM_ENABLE"] == "1"   # cross-node NVLink needs NCCL's cuMem buffers
+    # the actors see only what the launcher hands miles: on an InfiniBand node, NCCL's own transport
+    monkeypatch.setattr(module, "network_env", lambda: {"NCCL_NET": "IB"})
+    module.execute(args)
+    assert launched["extra_env_vars"]["NCCL_NET"] == "IB"
+    assert ADAPTER_OPTIONS | {"lora_rank", "lora_alpha"} <= {
+        f.name for f in dataclasses.fields(module.ScriptArgs)}
+
+
+def _lora_save(save: Path, rollout_id: int) -> Path:
+    """What miles writes for one LoRA save: the rollout side's state, then the adapter directory it commits
+    through a symlink (iter_N/adapter -> .adapter.<commit>)."""
+    state = save / "rollout" / str(rollout_id) / "data_source"
+    state.mkdir(parents=True)
+    (state / "state.pt").write_bytes(b"s" * 5)
+    iteration = save / f"iter_{rollout_id:07d}"
+    physical = iteration / f".adapter.{rollout_id:016x}"
+    (physical / "adapter_state").mkdir(parents=True)
+    (physical / "adapter_state" / "__0_0.distcp").write_bytes(b"a" * 64)
+    (physical / "training_state.json").write_text(json.dumps({"iteration": rollout_id, "first_rollout": 0}))
+    (physical / "adapter_parametrization.json").write_text("{}")
+    (iteration / "adapter").symlink_to(physical.name)
+    return iteration
+
+
+def test_a_local_lora_save_is_published_as_a_copy_with_its_rollout_state(tmp_path, capsys):
+    save, store_root = tmp_path / "local" / "checkpoints", tmp_path / "volume" / "checkpoints"
+    checkpoint.write_store_target(save, str(store_root), hash_files=True)
+    for rollout_id in (0, 1):
+        iteration = _lora_save(save, rollout_id)
+        checkpoint.publish(SimpleNamespace(), rollout_id, str(iteration), None)
+    store = CheckpointStore(store_root)
+    latest = store.latest()
+    assert (latest.step, latest.name, latest.location) == (2, "iter_0000001", str(store_root / "iter_0000001"))
+    assert latest.manifest["bundle"]["resumes"] == ["adapter", "optimizer", "scheduler"]
+    copied = store_root / "iter_0000001" / "adapter"
+    assert copied.is_dir() and not copied.is_symlink()   # the volume holds the adapter itself, not miles' link
+    assert {f["path"] for f in latest.manifest["files"]} == {
+        "adapter/adapter_state/__0_0.distcp", "adapter/training_state.json", "adapter/adapter_parametrization.json"}
+    assert all("sha256" in f for f in latest.manifest["files"])   # the recipe's checkpoint.hash_files
+    assert (store_root / "rollout" / "1" / "data_source" / "state.pt").read_bytes() == b"s" * 5
+    # the node keeps its newest save only: the store holds the rest
+    assert sorted(p.name for p in save.glob("iter_*")) == ["iter_0000001"]
+    assert sorted(p.name for p in (save / "rollout").iterdir()) == ["1"]
+    assert "published iter_0000001 (step 2)" in capsys.readouterr().out
+    unfinished = save / "iter_0000002"
+    (unfinished / "adapter").mkdir(parents=True)   # no adapter_parametrization.json: not committed
+    (save / "rollout" / "2").mkdir()
+    with pytest.raises(RuntimeError, match="completion marker"):
+        checkpoint.publish(SimpleNamespace(), 2, str(unfinished), None)
+
+
+def test_a_multi_node_lora_save_is_published_from_every_node(tmp_path, monkeypatch):
+    """Each node's disk holds its own ranks' shards; rank 0's node also the commit, its markers and the
+    rollout-side state. The hook has every node copy what it holds, then publishes the bundle in place."""
+    nodes = [tmp_path / f"node{rank}" / "checkpoints" for rank in range(2)]
+    store_root = tmp_path / "volume" / "checkpoints"
+    for save in nodes:
+        checkpoint.write_store_target(save, str(store_root), hash_files=False)
+    iteration = _lora_save(nodes[0], 3)
+    other = nodes[1] / iteration.name / f".adapter.{3:016x}" / "adapter_state"
+    other.mkdir(parents=True)
+    (other / "__1_0.distcp").write_bytes(b"b" * 32)   # rank 1's shard, on the other node only
+    (nodes[1] / iteration.name / ".adapter.00000000000000aa.deleting").mkdir()   # miles' retired commit
+
+    def every_node(fn, save, *rest):   # what the Ray tasks do: one call per node, each with its own disk
+        return [fn(str(node), *rest) for node in nodes]
+
+    monkeypatch.setattr(checkpoint, "on_every_node", every_node)
+    checkpoint.publish(SimpleNamespace(), 3, str(iteration), None)
+    latest = CheckpointStore(store_root).latest()
+    assert latest.name == "iter_0000003" and latest.step == 4
+    assert {f["path"] for f in latest.manifest["files"]} == {
+        "adapter/adapter_state/__0_0.distcp", "adapter/adapter_state/__1_0.distcp",
+        "adapter/training_state.json", "adapter/adapter_parametrization.json"}
+    assert (store_root / "rollout" / "3" / "data_source" / "state.pt").is_file()
+
+
+def test_a_resumed_lora_run_restores_its_newest_adapter_beside_its_rollout_state(tmp_path, monkeypatch):
+    from rft_miles import launch
+
+    site = {"volume_root": str(tmp_path / "vol"), "local_root": str(tmp_path / "local")}
+    out = resolve_run(INKLING[0], site=site, run_id="ink-resume-01", overrides=["train.num_rollout=3"],
+                      out=tmp_path / "run")
+    recipe, paths = launch._load(out)
+    save = Path(paths["local_checkpoints"])
+    checkpoint.write_store_target(save, paths["checkpoints"], hash_files=False)
+    checkpoint.publish(SimpleNamespace(), 1, str(_lora_save(save, 1)), None)
+    store = CheckpointStore(paths["checkpoints"])
+    commands = []
+
+    def run(command, abort_file, cwd):   # miles trains the third rollout and publishes it
+        commands.append(command)
+        checkpoint.publish(SimpleNamespace(), 2, str(_lora_save(save, 2)), None)
+        return 0
+
+    monkeypatch.setattr(launch, "run_until_abort", run)
+    monkeypatch.setenv("RFT_MILES_SRC", str(tmp_path / "miles"))
+    latest = store.latest()
+    launch._run_miles(recipe, paths, out, latest, 3, 7, launch._restore_adapter(store, latest, paths))
+    extra = shlex.split(commands[0][commands[0].index("--extra-args") + 1])
+    adapter = Path(extra[extra.index("--lora-adapter-path") + 1])
+    # where miles looks on a resume: <root>/iter_N/adapter, and the rollout side in <root>/rollout/N
+    assert adapter == Path(paths["resume_dir"]) / "iter_0000001" / "adapter"
+    assert (adapter / "training_state.json").is_file() and not adapter.is_symlink()
+    assert (Path(paths["resume_dir"]) / "rollout" / "1" / "data_source" / "state.pt").is_file()
+    assert store.latest().step == 3
+
+
+def test_a_model_the_images_sglang_lacks_stops_its_stages_before_anything_is_copied(tmp_path, monkeypatch):
+    from rft_miles import launch
+
+    site = {"volume_root": str(tmp_path / "vol"), "local_root": str(tmp_path / "local")}
+    out = resolve_run(INKLING[0], site=site, run_id="ink-guard-01", overrides=[], out=tmp_path / "run")
+    recipe, paths = launch._load(out)
+    assert recipe["model"]["sglang_module"] == "sglang.srt.models.inkling2"
+    copied = []
+    monkeypatch.setattr(launch, "_copy_dir", lambda source, target: copied.append(target))
+    monkeypatch.setattr(launch.importlib.util, "find_spec", lambda name: None)
+    for stage in (launch.stage_model, launch.train):
+        with pytest.raises(SystemExit, match="has no sglang.srt.models.inkling2"):
+            stage(recipe, paths, out)
+    assert not copied and not Path(paths["checkpoints"]).exists()
 
 
 def test_a_checkpoint_lacking_processor_files_gets_them_on_its_local_copy(tmp_path):
@@ -494,3 +773,36 @@ def test_on_several_nodes_node_0_runs_miles_on_the_cluster_and_the_others_join(t
     monkeypatch.setenv("POD_RANK", "0")
     launch.train(recipe, paths, out)
     assert calls[-2:] == [("head", 8), ("miles", "1")]   # miles submits to the cookbook's Ray cluster
+
+
+def test_a_model_copies_to_local_disk_whole_or_not_at_all(tmp_path, monkeypatch):
+    """The stages copy the model and its conversion to node-local disk file by file in parallel; the copy is
+    named the target only once every file landed, and a node that has it copies nothing again."""
+    import shutil
+
+    from rft_miles import launch
+
+    source = tmp_path / "volume" / "model"
+    for rel, data in {"config.json": b"{}", "iter_0000000/__0_0.distcp": b"a" * 64,
+                      "iter_0000000/__1_0.distcp": b"b" * 32, "tokenizer/vocab.json": b"v"}.items():
+        (source / rel).parent.mkdir(parents=True, exist_ok=True)
+        (source / rel).write_bytes(data)
+    (source / "empty").mkdir()
+    target = tmp_path / "local" / "model"
+    target.parent.mkdir()
+    launch._copy_dir(str(source), str(target))
+    copied = {p.relative_to(target).as_posix(): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+    assert copied == {p.relative_to(source).as_posix(): p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    assert (target / "empty").is_dir() and not (tmp_path / "local" / "model.partial").exists()
+    monkeypatch.setattr(shutil, "copy2", lambda *a, **k: pytest.fail("copied again"))
+    launch._copy_dir(str(source), str(target))   # already there
+
+    def fail_one(src, dst):
+        if Path(src).name == "__1_0.distcp":
+            raise OSError("volume read failed")
+        return shutil.copyfile(src, dst)
+
+    monkeypatch.setattr(shutil, "copy2", fail_one)
+    with pytest.raises(OSError, match="volume read failed"):
+        launch._copy_dir(str(source), str(tmp_path / "local" / "other"))
+    assert not (tmp_path / "local" / "other").exists()

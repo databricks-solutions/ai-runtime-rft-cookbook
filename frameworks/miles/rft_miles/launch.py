@@ -12,7 +12,8 @@ Stages:
                conversion by upstream's converter (`<model_dir>-megatron/<megatron_type>_torch_dist`)
   train        the model's launcher with the cookbook's hooks (rft_miles.render); it starts Ray
                and runs miles until `train.num_rollout` rollouts are trained. It resumes from the
-               newest published checkpoint of the run (`--load`). A task with its own tools runs
+               newest published checkpoint of the run: `--load` for a full model, the restored
+               adapter for a LoRA run (`--lora-adapter-path`). A task with its own tools runs
                them in a node-local tool service on every node for the length of the stage.
   stage_judge, calibrate, baseline_eval, export, eval, compare
                as for every framework (rft_cookbook.air.stages): evaluation serves the exported
@@ -27,6 +28,7 @@ import shlex
 import shutil
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import yaml
@@ -36,6 +38,8 @@ from rft_cookbook.air.stages import (baseline_eval, calibrate, compare, eval_, e
 from rft_cookbook.checkpoints import CheckpointStore
 from rft_miles.agent import CONFIG_KEY, ROW_KEY
 from rft_miles.render import GPUS_PER_NODE, launcher_path
+from rft_miles.checkpoint import ADAPTER, ROLLOUT_STATE, write_store_target
+from rft_miles.render import GPUS_PER_NODE, checkpoint_location, launcher_path, lora_rank
 
 MEGATRON = "/root/Megatron-LM"   # where the miles image keeps Megatron-LM
 
@@ -63,15 +67,42 @@ def _model_launcher(recipe):
     return module
 
 
+# Copies from the volume run in parallel: one stream reads far more slowly than many.
+COPY_THREADS = 16
+
+
 def _copy_dir(source: str, target: str) -> None:
     if Path(target).is_dir():
         return
     partial = Path(f"{target}.partial")
     shutil.rmtree(partial, ignore_errors=True)
     started = time.monotonic()
-    shutil.copytree(source, partial)
+    files = []
+    for root, _dirs, names in os.walk(source, followlinks=True):   # as copytree: linked contents are copied
+        out = partial / Path(root).relative_to(source)
+        out.mkdir(parents=True, exist_ok=True)
+        files += [(Path(root) / name, out / name) for name in names]
+    with ThreadPoolExecutor(COPY_THREADS) as pool:
+        for _ in pool.map(lambda pair: shutil.copy2(*pair), files):   # a failed copy raises here
+            pass
     partial.rename(target)
     print(f"[launch] copied {source} -> {target} in {time.monotonic() - started:.0f} s", flush=True)
+
+
+def _check_sglang_serves(recipe, stage: str) -> None:
+    """`model.sglang_module` is in the image: checked before a stage downloads or copies the model,
+    which takes hours for a large one."""
+    module = recipe["model"].get("sglang_module")
+    if not module:
+        return
+    try:
+        found = importlib.util.find_spec(module) is not None
+    except ModuleNotFoundError:   # a parent package is missing too
+        found = False
+    if not found:
+        raise SystemExit(f"[{stage}] this image's SGLang has no {module}, so it cannot run {recipe['model']['id']}: "
+                         "build the miles image from a reference image whose SGLang has it "
+                         "(frameworks/miles/README.md)")
 
 
 def prep(recipe, paths, rendered) -> None:
@@ -79,6 +110,27 @@ def prep(recipe, paths, rendered) -> None:
 
 
 def stage_model(recipe, paths, rendered) -> None:
+    """Download the model and convert it to torch_dist, on `compute.stage_nodes` nodes when its weights need them."""
+    _check_sglang_serves(recipe, "stage_model")
+    count = int(recipe["compute"].get("stage_nodes") or 1)
+    if count == 1:
+        _stage_and_convert(recipe, paths, 1)
+        return
+    from rft_cookbook.air import cluster
+
+    nodes = cluster.Nodes.from_env()
+    if nodes.count != count:
+        raise SystemExit(f"the recipe converts on {count} nodes (compute.stage_nodes), the job has {nodes.count}")
+    gpus = GPUS_PER_NODE[recipe["compute"]["accelerator"]]
+    rendezvous = nodes.rendezvous(Path(paths["run_dir"]) / "stage_model" / "cluster")
+    if nodes.rank == 0:
+        os.environ["MILES_SCRIPT_EXTERNAL_RAY"] = "1"   # miles runs the conversion on this cluster
+        cluster.run_head(nodes, gpus, rendezvous, lambda: _stage_and_convert(recipe, paths, count))
+    else:
+        cluster.run_worker(nodes, gpus, rendezvous)
+
+
+def _stage_and_convert(recipe, paths, num_nodes: int) -> None:
     from rft_cookbook.air.stage_model import stage
 
     model = recipe["model"]
@@ -93,16 +145,30 @@ def stage_model(recipe, paths, rendered) -> None:
     if (target / "latest_checkpointed_iteration.txt").is_file():
         print(f"[stage_model] {target} is converted")
         return
-    scratch = Path(paths["local_dir"]) / "convert"
     os.environ.update({"CONVERT_KEEP_PP1": "1", "CUDA_DEVICE_MAX_CONNECTIONS": "1"})
     gpus = GPUS_PER_NODE[recipe["compute"]["accelerator"]]
-    script = _model_launcher(recipe).ScriptArgs(model_name=model["model_name"], ckpt_dir=str(scratch), num_nodes=1,
+    if num_nodes == 1:
+        scratch = Path(paths["local_dir"]) / "convert"
+        _convert(recipe, paths, scratch, gpus, 1)
+        _copy_dir(str(scratch / f"{kind}_torch_dist"), str(target))
+    else:
+        # Every rank writes its own shards from its own node, so straight into the volume they share (which
+        # renames no directories). Megatron writes latest_checkpointed_iteration.txt last: until then the
+        # conversion counts as unfinished and the next stage_model redoes it.
+        shutil.rmtree(target, ignore_errors=True)
+        _convert(recipe, paths, Path(paths["megatron_dir"]), gpus, num_nodes)
+    print(f"[stage_model] converted {model['id']}@{model['revision'][:12]} -> {target}")
+
+
+def _convert(recipe, paths, out: Path, gpus: int, num_nodes: int) -> None:
+    """miles' HF -> torch_dist conversion into out/<megatron_type>_torch_dist, on num_nodes nodes."""
+    model, kind = recipe["model"], recipe["model"]["megatron_type"]
+    script = _model_launcher(recipe).ScriptArgs(model_name=model["model_name"], ckpt_dir=str(out), num_nodes=num_nodes,
                                                     num_gpus_per_node=gpus, hf_checkpoint=paths["model_dir"])
     script.create_backend().convert_checkpoint(
-        model_name=kind, megatron_model_type=kind, num_gpus_per_node=gpus, dir_dst=str(scratch),
-        hf_checkpoint=paths["model_dir"], megatron_path=MEGATRON, extra_args=model.get("convert_args", ""))
-    _copy_dir(str(scratch / f"{kind}_torch_dist"), str(target))
-    print(f"[stage_model] converted {model['id']}@{model['revision'][:12]} -> {target}")
+        model_name=kind, megatron_model_type=kind, num_gpus_per_node=gpus, dir_dst=str(out),
+        hf_checkpoint=paths["model_dir"], megatron_path=MEGATRON, extra_args=model.get("convert_args", ""),
+        multinode=num_nodes > 1, num_nodes=num_nodes)
 
 
 def _agent_inputs(recipe, paths) -> int:
@@ -149,12 +215,16 @@ def train(recipe, paths, rendered) -> None:
     from rft_cookbook.air.stage_model import free_gb
     from rft_cookbook.tools import service
 
+    _check_sglang_serves(recipe, "train")
     store = CheckpointStore(paths["checkpoints"], hash_files=False)
     latest, total = store.latest(), int(recipe["train"]["num_rollout"])
     store.set_retention((recipe.get("checkpoint") or {}).get("keep"))   # the save hook applies it
     if latest is not None and latest.step >= total:
         print(f"[train] {latest.name} already reaches train.num_rollout; nothing to train")
         return
+    if checkpoint_location(recipe) == "local":   # miles saves on this node; the save hook publishes each save
+        write_store_target(paths["local_checkpoints"], paths["checkpoints"],
+                           hash_files=bool((recipe.get("checkpoint") or {}).get("hash_files")))
     nodes = cluster.Nodes.from_env()
     if nodes.count != int(recipe["compute"]["nodes"]):
         raise SystemExit(f"the recipe trains on {recipe['compute']['nodes']} nodes, the job has {nodes.count}")
@@ -164,10 +234,12 @@ def train(recipe, paths, rendered) -> None:
     _add_processor_files(recipe, paths)
     _copy_dir(paths["megatron_dir"], paths["local_megatron"])
     rows = _agent_inputs(recipe, paths)
+    # every rank loads its own adapter shards from its node's disk: each node restores the whole bundle
+    adapter = _restore_adapter(store, latest, paths) if lora_rank(recipe) and latest is not None else None
     resources = task_resources(recipe, paths)
     process = start_resources(recipe, paths, resources)
     try:
-        run = lambda: _run_miles(recipe, paths, rendered, store, latest, total, rows)   # noqa: E731
+        run = lambda: _run_miles(recipe, paths, rendered, latest, total, rows, adapter)   # noqa: E731
         if nodes.count == 1:
             run()
             return
@@ -183,11 +255,29 @@ def train(recipe, paths, rendered) -> None:
             service.stop(process, paths["run_id"])
 
 
-def _run_miles(recipe, paths, rendered, store: CheckpointStore, latest, total: int, rows: int) -> None:
+def _restore_adapter(store: CheckpointStore, latest, paths) -> str:
+    """The newest published adapter, restored to local disk with its rollout-side state beside it, where
+    miles looks for that state on a resume (`<root>/iter_N/adapter` and `<root>/rollout/N`)."""
+    root = Path(paths["resume_dir"])
+    shutil.rmtree(root, ignore_errors=True)
+    bundle = store.restore(latest, root)
+    rollout_id = str(latest.manifest["bundle"]["metadata"]["rollout_id"])
+    state = Path(paths["checkpoints"]) / ROLLOUT_STATE / rollout_id
+    if not state.is_dir():
+        raise SystemExit(f"[train] {latest.name} has no rollout-side state at {state}; it cannot be resumed")
+    shutil.copytree(state, root / ROLLOUT_STATE / rollout_id)
+    return str(bundle / ADAPTER)
+
+
+def _run_miles(recipe, paths, rendered, latest, total: int, rows: int, adapter: str | None) -> None:
+    store = CheckpointStore(paths["checkpoints"], hash_files=False)
     launcher = json.loads((rendered / "miles.json").read_text())
+    extra = list(launcher["extra_args"])
+    if adapter is not None:   # the frozen base loads as usual; the adapter resumes
+        extra += ["--lora-adapter-path", adapter]
     # the launcher is a one-command typer app: its options follow the script, with no command name
     command = [sys.executable, str(launcher_path(recipe, _src())), *launcher["options"],
-               "--extra-args", shlex.join(launcher["extra_args"])]
+               "--extra-args", shlex.join(extra)]
     _write(Path(paths["run_dir"]) / "train" / f"command-{int(time.time())}.json", command)
     print(f"[train] {rows} prompts; {'resuming from ' + latest.name if latest else 'from the base model'}", flush=True)
     print("[train] " + shlex.join(command), flush=True)

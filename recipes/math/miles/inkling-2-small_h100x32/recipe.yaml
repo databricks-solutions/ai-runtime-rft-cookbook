@@ -1,0 +1,51 @@
+# Math on miles: Inkling 2 Small LoRA on 4 nodes of 8 H100s, served as adapters.
+# Upstream's LoRA recipe for the model, on H100s: the trainer's BF16 base needs all 32 GPUs, and the
+# conversion to torch_dist runs on the same 4 nodes (compute.stage_nodes), as one node's GPUs cannot hold it.
+# Each node's engine serves the release's quantized experts with the BF16 adapters beside them.
+extends: agentic/miles
+description: Math on miles, Inkling 2 Small LoRA served as adapters, 4 nodes of 8 H100s (training trial).
+task: math
+
+model:
+  id: thinkingmachines/Inkling-2-Small
+  revision: 885d78bfca61a7e9a498e33cfa7ad35850533b8c
+  launcher: rft_miles/launchers/inkling2_small.py   # the cookbook's: upstream's has three commands and its own paths
+  model_name: Inkling2
+  megatron_type: inkling2
+  # the converter dequantizes the NVFP4 / MXFP8 experts to BF16, split over the 32 GPUs (no pipeline parallelism)
+  convert_args: >-
+    --tensor-model-parallel-size 1 --pipeline-model-parallel-size 1 --context-parallel-size 1
+    --expert-model-parallel-size 32 --expert-tensor-parallel-size 1
+  tool_parser: inkling2               # Inkling's format; auto tool choice is not grammar-constrained
+  reasoning_parser: inkling           # the session server returns the thinking as reasoning_content
+  tito_model: inkling                 # the Inkling family's template and token boundary
+  sglang_module: sglang.srt.models.inkling2   # checked before stage_model and train download anything
+
+data:                          # the math quickstart's data: one prepared copy serves every framework
+  levels: [1, 2, 3]
+  train_limit: 0
+  eval_limit: 0
+
+agent:
+  max_turns: 3
+  max_response_tokens: 4096    # upstream's --rollout-max-response-len for this model
+  max_turn_tokens: 4096
+
+train:
+  num_rollout: 3
+  rollout_batch_size: 4
+  n_samples_per_prompt: 8      # upstream's GRPO group for this model
+  lr: 5.0e-5                   # upstream's validated LoRA learning rate
+  lora_rank: 32
+  lora_alpha: 32
+  save_interval: 3             # one save, after the last rollout
+
+checkpoint:
+  location: local              # every node saves its ranks' adapter shards; each save is published from all
+
+compute:
+  nodes: 4
+  stage_nodes: 4               # the BF16 conversion needs the 32 GPUs' memory too
+  accelerator: GPU_8xH100
+  timeout_minutes: 480         # stage_model: download, multi-node conversion to BF16 on the volume
+  train_timeout_minutes: 600

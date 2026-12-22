@@ -21,6 +21,8 @@ model:
                                # the model family (qwen36, glm53, ...); null is miles' best-effort default
   processor_from: null         # {id, revision, files}: files the checkpoint lacks, copied in from another
                                # repository at train time (e.g. a slice cut from a larger model)
+  sglang_module: null          # SGLang's module for a model the image may not serve: stage_model and train
+                               # check it before they download or copy anything
   chat_template_kwargs: {}
 
 train:
@@ -36,6 +38,9 @@ train:
   entropy_coeff: null
   save_interval: 1             # rollouts between saves; every save is published
   save_hf: false               # Hugging Face weights in every save (needed by export and eval)
+  lora_rank: null              # > 0: train LoRA adapters of this rank on a frozen base (the model's launcher
+                               # must support it); the checkpoints then hold the adapters only
+  lora_alpha: null             # null keeps the launcher's
   seed: 42
   max_consecutive_exclusions: 32   # excluded episodes, without a decided one between them, that stop the run
   judge_outage_wait_s: 1800        # when those are judge failures, how long rollouts wait for the judge first
@@ -47,11 +52,17 @@ rollout:
   extra_args: []               # further miles flags, after the cookbook's
 
 checkpoint:
+  location: volume             # volume: miles saves into the run's checkpoints, published in place; local:
+                               # it saves on node-local disk and each save is published as a copy, every node
+                               # copying its ranks' shards (a LoRA recipe needs it: miles commits an adapter
+                               # directory through a symlink)
   hash_files: false
   keep: null                   # published checkpoints kept (newest first, and the newest with complete
                                # Hugging Face weights); null keeps all
 
 compute:
   nodes: 1
+  stage_nodes: null            # stage_model's nodes (default 1): a model whose BF16 weights exceed one node's
+                               # GPUs converts on several (rft_miles.launch)
   accelerator: GPU_8xB300
   timeout_minutes: 120         # includes the time the job waits for a node
