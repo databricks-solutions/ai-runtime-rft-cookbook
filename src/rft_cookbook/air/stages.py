@@ -195,9 +195,13 @@ def write_receipt(paths, stage: str, overrides: list[str]) -> dict[str, Any]:
     from rft_cookbook.recipe import recipes_root
 
     code = {**code_identity(recipes_root().parent), "commit": os.environ.get("RFT_CODE_COMMIT")}
+    # every node writes its own file: nodes may share a hostname, and a volume takes one writer per file
+    node = os.environ.get("NODE_RANK", "0")   # set by AI Runtime on every node of a job
     receipt = {"stage": stage, "code": code, "image": os.environ.get("RFT_IMAGE"), "overrides": list(overrides),
-               "recipe_sha256": paths["recipe_sha256"], "host": socket.gethostname(), "at": time.time()}
-    _write(Path(paths["run_dir"]) / "receipts" / f"{stage}-{int(receipt['at'])}-{receipt['host']}.json", receipt)
+               "recipe_sha256": paths["recipe_sha256"], "host": socket.gethostname(), "node": node,
+               "at": time.time()}
+    name = f"{stage}-{int(receipt['at'])}-{receipt['host']}-node{node}.json"
+    _write(Path(paths["run_dir"]) / "receipts" / name, receipt)
     return receipt
 
 

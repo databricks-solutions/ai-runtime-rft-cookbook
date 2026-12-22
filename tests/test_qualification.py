@@ -133,3 +133,20 @@ def test_a_stage_receipt_names_the_snapshot_it_runs(tmp_path, monkeypatch):
     assert json.loads(written.read_text()) == receipt
     assert receipt["code"]["sha256"] == qualification.code_identity(tmp_path / "snapshot")["sha256"]
     assert (receipt["image"], receipt["overrides"]) == ("verl@sha256:abc", ["train.seed=7"])
+
+
+def test_every_node_of_a_job_writes_its_own_receipt(tmp_path, monkeypatch):
+    """Nodes that share a hostname and start in the same second still write separate files: a volume
+    refuses a second writer on one file (EINVAL)."""
+    from rft_cookbook.air import stages
+
+    (tmp_path / "snapshot" / "recipes").mkdir(parents=True)
+    monkeypatch.setenv("RFT_RECIPES", str(tmp_path / "snapshot" / "recipes"))
+    monkeypatch.setattr(stages.socket, "gethostname", lambda: "main.host.local")   # every node's, on some workspaces
+    monkeypatch.setattr(stages.time, "time", lambda: 1797759972.5)
+    paths = {"run_dir": str(tmp_path / "run"), "recipe_sha256": "r"}
+    for rank in ("0", "1"):
+        monkeypatch.setenv("NODE_RANK", rank)
+        stages.write_receipt(paths, "train", [])
+    written = sorted(p.name for p in (tmp_path / "run" / "receipts").glob("*.json"))
+    assert written == ["train-1797759972-main.host.local-node0.json", "train-1797759972-main.host.local-node1.json"]
