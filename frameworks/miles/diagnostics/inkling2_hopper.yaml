@@ -1,0 +1,20 @@
+# Inkling 2's Hopper code in the miles image's SGLang (inkling2_hopper.py), on one H100. No model, no
+# training, no checkpoints.
+experiment_name: rft-debug-inkling2-hopper
+# If 1-GPU H100 compute does not start, run it on one 8-GPU node, of which it uses one GPU:
+# --override compute.accelerator_type=GPU_8xH100
+# --override compute.num_accelerators=8
+compute:
+  num_accelerators: 1
+  accelerator_type: GPU_1xH100
+environment:
+  unity_catalog_image: <miles-image>
+code_source:
+  root_path: ..
+  include_paths: [diagnostics/inkling2_hopper.py]
+env_variables:
+  TRITON_CACHE_DIR: /tmp/triton
+max_retries: 0
+timeout_minutes: 30
+# as the jobs run (launch/node.sh): Mooncake's bundled OpenSSL aborts on the base's FIPS variable
+command: env -u OPENSSL_FORCE_FIPS_MODE /opt/venv/bin/python ${CODE_SOURCE_PATH}/diagnostics/inkling2_hopper.py

@@ -12,6 +12,11 @@
 # evaluation stages run on the verl image (vLLM) with no miles at all.
 set -euo pipefail
 STAGE="${1:?stage}"
+# The AI Runtime base sets OPENSSL_FORCE_FIPS_MODE=0. miles imports Mooncake (miles.utils.object_store),
+# whose wheel bundles RHEL's OpenSSL 1.1.1k: that build forces FIPS mode whenever the variable is set at
+# all, fails its self-test and aborts the process. Unset, it means "not forced" to every OpenSSL here,
+# as 0 does to the image's own.
+unset OPENSSL_FORCE_FIPS_MODE
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 command -v ray >/dev/null 2>&1 || export PATH="/opt/venv/bin:${PATH}"
 PY="${RFT_PYTHON:-python3}"

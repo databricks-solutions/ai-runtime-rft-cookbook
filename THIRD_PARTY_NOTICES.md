@@ -25,7 +25,8 @@ open-source prototype (Apache-2.0) that this cookbook grew out of.
 | `src/rft_cookbook/tools/{sandbox,sandbox_child}.py` | verl-on-air `usecases/officeqa/sandbox.py` | Apache-2.0 |
 | `src/rft_cookbook/air/stage_model.py` | verl-on-air `engine/stage_model.py` | Apache-2.0 |
 | `frameworks/verl/image/*` | verl-on-air `docker/` | Apache-2.0 |
-| `frameworks/miles/rft_miles/launchers/qwen3_6_35b_a3b.py` | miles (radixark/miles, commit 8e99947) `scripts/run_qwen3_6_35b_a3b_mtp.py`, with its GLM-5.3-Flash launcher's options (`scripts/run_glm5_3_flash.py`); copyright RadixArk, Inc. | Apache-2.0 |
+| `frameworks/miles/rft_miles/launchers/qwen3_6_35b_a3b.py` | miles (radixark/miles, commit c6cf9c9) `scripts/run_qwen3_6_35b_a3b_mtp.py`, with its GLM-5.3-Flash launcher's options (`scripts/run_glm5_3_flash.py`); copyright RadixArk, Inc. | Apache-2.0 |
+| `frameworks/miles/image/sglang-inkling2.patch` | SGLang (sgl-project/sglang): main up to commit 6515ac2 (#50186) merged into `sglang-miles` commit 486f3f5, main's Inkling 2 files and the Inkling 2 LoRA layers of PR #53710 (commit 4625c44); and, from the SGLang in miles' Inkling 2 Small release image (`radixark/miles:inkling-2-small`), `python/sglang/srt/parser/inkling2/`, the routed-expert capture, memory-saver regions and six-member attention LoRA table; with the cookbook's own Hopper expert LoRA and online Marlin expert updates; copyright the SGLang authors and RadixArk, Inc. (`frameworks/miles/image/sglang.lock.json`) | Apache-2.0 (SGLang's; the release image's tree carries its license) |
 
 The last-`\boxed{}` extraction in `tasks/math/grading.py` follows the MATH benchmark's evaluation
 (Hendrycks et al., 2021; MIT).
@@ -54,7 +55,7 @@ verl ([Notice.txt](https://github.com/verl-project/verl/blob/8718ca30a3f002f93b7
 Copyright 2023-2024 Bytedance Ltd. and/or its affiliates
 ```
 
-miles ([NOTICE](https://github.com/radixark/miles/blob/8e99947cc950791b82c74e5392370cb43df70637/NOTICE)):
+miles ([NOTICE](https://github.com/radixark/miles/blob/c6cf9c93692bc8cebdcea8188067c7e585adb3d7/NOTICE)):
 
 ```
 Miles

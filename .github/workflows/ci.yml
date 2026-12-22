@@ -69,7 +69,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.13.*"
-      - run: pip install pytest pyyaml==6.0.3 sympy==1.14.0 pylatexenc==2.10 setuptools transformers openai numpy aiohttp
+      # omegaconf: miles' function registry imports it to read a hook's config
+      - run: pip install pytest pyyaml==6.0.3 sympy==1.14.0 pylatexenc==2.10 setuptools transformers openai numpy aiohttp omegaconf
       - run: pip install --no-deps --no-build-isolation -e . -e frameworks/miles
       - name: The pinned miles source, checked against its sha256
         run: |

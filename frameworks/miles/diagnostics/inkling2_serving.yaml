@@ -1,0 +1,20 @@
+# One Inkling 2 SGLang engine on one node of 8 H100s, as a miles run starts its engines, answering a request
+# (inkling2_serving.py). No trainer. Set RFT_MODEL to the staged model on the volume: stage_model's
+# <volume root>/models/Inkling-2-Small@<revision>.
+experiment_name: rft-debug-inkling2-serving
+compute:
+  num_accelerators: 8
+  accelerator_type: GPU_8xH100
+environment:
+  unity_catalog_image: <miles-image>
+code_source:
+  root_path: ..
+  include_paths: [diagnostics/inkling2_serving.py]
+env_variables:
+  RFT_MODEL: <model-dir>
+  TRITON_CACHE_DIR: /tmp/triton
+max_retries: 0
+timeout_minutes: 90
+# as the jobs run (launch/node.sh): Mooncake's bundled OpenSSL aborts on the base's FIPS variable
+command: env -u OPENSSL_FORCE_FIPS_MODE /opt/venv/bin/python ${CODE_SOURCE_PATH}/diagnostics/inkling2_serving.py
+  --model ${RFT_MODEL}

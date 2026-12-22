@@ -116,7 +116,7 @@ def test_the_qwen_twin_trains_and_evaluates_as_its_verl_recipe_does(tmp_path):
     assert (t["lr"], t["kl_loss_coef"], t["seed"]) == (v["lr"], v["kl_loss_coef"], v["seed"])
     flags = _flags(launcher["extra_args"])
     assert flags["--global-batch-size"] == "16" and flags["--kl-loss-coef"] == "0.01" and flags["--lr"] == "1e-06"
-    assert flags["--rollout-max-prompt-len"] == "2048" and flags["--rollout-max-context-len"] == "98304"
+    assert flags["--rollout-max-prompt-len"] == "2048" and flags["--max-seq-len"] == "98304"   # verl's 2048 + 96256
     assert flags["--tito-model"] == "qwen36"   # Qwen3.6's appendable template and token boundary
     assert flags["--save-hf"] == f"{plan['checkpoints']}/iter_{{rollout_id:07d}}/hf"
     assert launcher_path(recipe, Path("/miles")).name == "qwen3_6_35b_a3b.py"   # the cookbook's own launcher
@@ -126,8 +126,8 @@ def test_the_qwen_twin_trains_and_evaluates_as_its_verl_recipe_does(tmp_path):
         resolve_run(QWEN, site=SITE, run_id="oqa-test-02", out=tmp_path / "run2", overrides=["eval.baseline_run=x-01"])
 
 
-def test_the_cookbook_launcher_trains_no_mtp_and_matches_verls_algorithm(monkeypatch):
-    """Against a stand-in for miles' command_utils: the train arguments the launcher builds."""
+def _cookbook_launcher(monkeypatch, ref: str):
+    """A recipe's cookbook launcher, imported against a stand-in for miles' command_utils."""
     import dataclasses
     import importlib.util
     import sys
@@ -147,11 +147,24 @@ def test_the_cookbook_launcher_trains_no_mtp_and_matches_verls_algorithm(monkeyp
     monkeypatch.setitem(sys.modules, "miles.utils.external_utils.command_utils", stub)
     sys.modules["miles.utils.external_utils"].command_utils = stub
     monkeypatch.setitem(sys.modules, "typer", types.ModuleType("typer"))
-    path = launcher_path(load_recipe(QWEN), Path("/miles"))
+    path = launcher_path(load_recipe(ref), Path("/miles"))
     spec = importlib.util.spec_from_file_location("rft_test_launcher", path)
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
+    return module
+
+
+# every option the adapter passes a launcher (rft_miles.render.resolve_run)
+ADAPTER_OPTIONS = {"model_name", "num_nodes", "num_gpus_per_node", "hf_checkpoint", "ckpt_dir", "num_rollout",
+                   "rollout_max_response_len", "train_offload_dir", "run_id", "extra_args"}
+
+
+def test_the_cookbook_launcher_trains_no_mtp_and_matches_verls_algorithm(monkeypatch):
+    """Against a stand-in for miles' command_utils: the train arguments the launcher builds."""
+    import dataclasses
+
+    module = _cookbook_launcher(monkeypatch, QWEN)
     args = module.ScriptArgs(hf_checkpoint="/hf", ckpt_dir="/ckpt", extra_args="--lr 2e-6")
     train = module.train_args(args)
     assert "mtp" not in train.lower() and "speculative" not in train   # verl trains no MTP, decodes plainly
@@ -181,10 +194,14 @@ def test_the_cookbook_launcher_trains_no_mtp_and_matches_verls_algorithm(monkeyp
     module.ScriptArgs.create_backend = lambda self: SimpleNamespace(execute_train=lambda **kw: launched.update(kw))
     module.execute(args)
     assert launched["train_script"] == "train_async.py"   # the next rollout generates while one trains
-    # every option the adapter passes is one of the launcher's
-    out_options = {"model_name", "num_nodes", "num_gpus_per_node", "hf_checkpoint", "ckpt_dir", "num_rollout",
-                   "rollout_max_response_len", "train_offload_dir", "run_id", "extra_args"}
-    assert out_options <= {f.name for f in dataclasses.fields(module.ScriptArgs)}
+    assert ADAPTER_OPTIONS <= {f.name for f in dataclasses.fields(module.ScriptArgs)}   # all the adapter passes
+def test_the_lock_fetches_the_commit_it_pins():
+    from rft_miles.render import LOCK
+
+    assert LOCK["tarball"] == f"https://codeload.github.com/{LOCK['repository']}/tar.gz/{LOCK['commit']}"
+    assert len(LOCK["tarball_sha256"]) == 64 and len(LOCK["commit"]) == 40
+
+
 
 
 def test_a_checkpoint_lacking_processor_files_gets_them_on_its_local_copy(tmp_path):
@@ -410,6 +427,34 @@ def test_the_checked_in_jobs_match_the_recipe(ref):
             assert env.get("RFT_LOCAL_ROOT") == "/tmp/rft", stage
         elif expected["accelerator"] == "GPU_8xH100":
             assert "RFT_LOCAL_ROOT" not in env, stage
+
+
+def test_every_job_drops_the_fips_variable_before_python_starts():
+    """Mooncake's bundled OpenSSL 1.1.1k (imported by miles.utils.object_store) aborts the process when
+    the AI Runtime base's OPENSSL_FORCE_FIPS_MODE is set at all: node.sh unsets it first."""
+    script = (ROOT.parent / LAUNCHER).read_text()
+    first_python = min(p for p in (script.find(t) for t in ('"${PY}"', "python", "exec ")) if p >= 0)
+    assert -1 < script.find("unset OPENSSL_FORCE_FIPS_MODE") < first_python
+
+
+def test_the_image_applies_the_sglang_patch_its_lock_names():
+    """The SGLang patch (Inkling 2 Small) is the one sglang.lock.json hashes, the Dockerfile applies it
+    to the commit the lock names, and it changes Python only: the reference's compiled extensions stay."""
+    import hashlib
+    import re
+
+    image = ROOT.parent / "frameworks" / "miles" / "image"
+    lock = json.loads((image / "sglang.lock.json").read_text())
+    patch = (image / lock["patch"]).read_bytes()
+    assert hashlib.sha256(patch).hexdigest() == lock["patch_sha256"]
+    dockerfile, build = (image / "Dockerfile").read_text(), (image / "build.sh").read_text()
+    assert f"COPY image/{lock['patch']} /tmp/{lock['patch']}" in dockerfile
+    assert '"$(git -C /sgl-workspace/sglang rev-parse HEAD)" = "${SGLANG_COMMIT}"' in dockerfile
+    assert "--build-arg SGLANG_COMMIT=" in build and "sglang.lock.json" in build
+    # a fork's miles pin: the reference image was built from the upstream commit the fork is built on
+    assert "l.get('reference_commit', l['commit'])" in build and "--build-arg MILES_COMMIT=" in build
+    paths = re.findall(rb"^diff --git a/(\S+) b/", patch, re.M)
+    assert paths and all(p.startswith(b"python/sglang/") or p == b"python/pyproject.toml" for p in paths)
 
 
 def test_a_stage_job_takes_the_compute_its_stage_needs():

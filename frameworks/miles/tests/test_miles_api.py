@@ -12,7 +12,6 @@ import asyncio
 import inspect
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -35,10 +34,25 @@ def _calls(relative: str, name: str) -> list[ast.Call]:
             and (getattr(node.func, "id", None) == name or getattr(node.func, "attr", None) == name)]
 
 
-def _binds(fn, call: ast.Call, *, drop: tuple[str, ...] = ()) -> None:
-    """`fn` accepts the arguments of `call` (positional count, keyword names)."""
+def _binds(fn, call: ast.Call, *, drop: tuple[str, ...] = (), extra: tuple[str, ...] = ()) -> None:
+    """`fn` accepts the arguments of `call` (positional count, keyword names), and `extra` keywords too."""
     keywords = {k.arg: None for k in call.keywords if k.arg and k.arg not in drop}
-    inspect.signature(fn).bind(*([None] * len(call.args)), **keywords)
+    inspect.signature(fn).bind(*([None] * len(call.args)), **keywords, **dict.fromkeys(extra))
+
+
+def _spread_keywords(relative: str, call: ast.Call) -> tuple[list[str], list[str]]:
+    """The keys a `**name` argument of `call` passes, where `name` is a dict built in the same module:
+    those of its literal (always passed), and those assigned to it afterwards (passed when set)."""
+    names = {k.value.id for k in call.keywords if k.arg is None and isinstance(k.value, ast.Name)}
+    always, sometimes = [], []
+    for node in ast.walk(ast.parse((SOURCE / relative).read_text())):
+        target = getattr(node, "target", None) or (node.targets[0] if isinstance(node, ast.Assign) else None)
+        if isinstance(target, ast.Name) and target.id in names and isinstance(node.value, ast.Dict):
+            always += [k.value for k in node.value.keys if isinstance(k, ast.Constant)]
+        elif (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name) and target.value.id in names
+              and isinstance(target.slice, ast.Constant)):
+            sometimes.append(target.slice.value)
+    return always, sometimes
 
 
 def test_the_hooks_fit_the_calls_the_pinned_miles_makes():
@@ -47,8 +61,13 @@ def test_the_hooks_fit_the_calls_the_pinned_miles_makes():
     (step,) = _calls("backends/megatron_utils/model.py", "custom_before_train_step_hook")
     _binds(load_function(render.DIAGNOSTICS), step)
     (agent,) = _calls("rollout/generate_hub/agentic_tool_call.py", "call_agent_function")
-    _binds(load_function(render.AGENT), ast.Call(func=agent.func, args=[], keywords=agent.keywords),
-           drop=("mode", "on_child_reports"))                       # call_agent_function's own; fn(**the rest)
+    always, sometimes = _spread_keywords("rollout/generate_hub/agentic_tool_call.py", agent)
+    assert {"base_url", "prompt", "request_kwargs", "metadata"} <= set(always) | {k.arg for k in agent.keywords}
+    call = ast.Call(func=agent.func, args=[], keywords=agent.keywords)
+    # call_agent_function's own arguments are dropped; the agent function gets the rest, api_key only with
+    # --session-server-auth
+    _binds(load_function(render.AGENT), call, drop=("mode", "on_child_reports"), extra=tuple(always))
+    _binds(load_function(render.AGENT), call, drop=("mode", "on_child_reports"), extra=(*always, *sometimes))
     (match,) = _calls("rollout/session/linear_trajectory.py", "message_matcher")
     _binds(load_function(render.MATCHER), match)
     # the session server loads its post-processor for a synchronous call
@@ -58,11 +77,14 @@ def test_the_hooks_fit_the_calls_the_pinned_miles_makes():
 
 def test_the_reward_hook_answers_through_miles_reward_dispatch():
     from miles.rollout.rm_hub import async_rm, batched_async_rm
+    from miles.utils.args.custom_function import CustomFunctionConfig
+    from miles.utils.args.custom_view import ImmutableNamespace
     from miles.utils.types import Sample
 
     from rft_miles.agent import REWARD_KEY
 
-    args = SimpleNamespace(custom_rm_path=render.REWARD, rm_type=None)
+    # as miles' parser hands them over: a frozen namespace, with the hook parsed into its config
+    args = ImmutableNamespace(custom_rm_path=CustomFunctionConfig(path=render.REWARD), rm_type=None)
     scored, excluded = Sample(metadata={REWARD_KEY: 1.0}), Sample(metadata={REWARD_KEY: None})
     assert asyncio.run(async_rm(args, scored)) == 1.0
     assert asyncio.run(batched_async_rm(args, [scored, excluded])) == [1.0, None]   # a session's samples together
@@ -83,12 +105,26 @@ def test_the_postprocessor_runs_on_miles_samples(tmp_path):
     assert out.metadata[REWARD_KEY] == 1.0 and out.metadata["rft_episode_id"] == "e1"   # miles merged the agent's
 
 
+def _is_arg(node) -> bool:
+    return isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", None)) == "Arg"
+
+
 def _defined_flags() -> set[str]:
+    """The flags miles defines: argparse's `add_argument("--x")`, and the typed config fields
+    (`name: A[type, Arg(...)]`, miles.utils.args.schema) whose flag is `--name` or the Arg's `cli_name`,
+    with its aliases."""
     flags = set()
     for path in SOURCE.rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "add_argument":
                 flags |= {a.value for a in node.args if isinstance(a, ast.Constant) and str(a.value).startswith("--")}
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                for arg in filter(_is_arg, ast.walk(node.annotation)):
+                    keywords = {k.arg: k.value for k in arg.keywords}
+                    name = keywords.get("cli_name")
+                    flags.add(name.value if isinstance(name, ast.Constant) else "--" + node.target.id.replace("_", "-"))
+                    if isinstance(keywords.get("aliases"), (ast.Tuple, ast.List)):
+                        flags |= {e.value for e in keywords["aliases"].elts if isinstance(e, ast.Constant)}
     return flags
 
 

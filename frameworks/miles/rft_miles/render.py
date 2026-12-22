@@ -141,8 +141,10 @@ def miles_args(recipe: dict[str, Any], paths: dict[str, Any], task=None) -> list
         args += ["--custom-megatron-before-train-step-hook-path", DIAGNOSTICS, "--observe-training-entropy"]
     if task is not None:   # prompts the context cannot hold are filtered out, as verl filters them
         prompt = int(recipe["data"]["max_prompt_tokens"])
+        # a trajectory longer than prompt and response budget together is cut where the session server
+        # assembles its samples, as verl's response_length cuts it (rft_miles.attest drops a cut answer)
         args += ["--rollout-max-prompt-len", str(prompt),
-                 "--rollout-max-context-len", str(prompt + task.budgets.max_response_tokens)]
+                 "--max-seq-len", str(prompt + task.budgets.max_response_tokens)]
     return args + [str(a) for a in (recipe.get("rollout") or {}).get("extra_args") or []]
 
 

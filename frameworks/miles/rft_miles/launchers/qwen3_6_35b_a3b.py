@@ -1,6 +1,6 @@
 # Copyright 2025-2026 RadixArk, Inc. Modified for the RFT cookbook (see THIRD_PARTY_NOTICES.md).
 # Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE at the repository root).
-# Derived from miles' scripts/run_qwen3_6_35b_a3b_mtp.py at 8e99947 (rft_miles/miles.lock.json).
+# Derived from miles' scripts/run_qwen3_6_35b_a3b_mtp.py at c6cf9c9 (rft_miles/miles.lock.json).
 """Qwen3.6-35B-A3B on upstream miles, with the training settings of the cookbook's verl recipe
 for the same model (recipes/officeqa/verl/qwen3.6-35b-a3b_h100x16).
 

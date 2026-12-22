@@ -31,8 +31,36 @@ pinned miles revision; update the image and source pin together.
 
 The image packages miles' reference Python environment on the AI Runtime base. To fit the
 20 GB image limit, it omits unused packages and prebuilt kernels for unneeded architectures.
-The Qwen launcher uses Triton attention and MoE kernels. The
-[Dockerfile](image/Dockerfile) lists the image contents and exclusions.
+The Qwen launcher uses Triton attention and MoE kernels; the Inkling 2 launcher uses SGLang's own
+FlashAttention 4, which has Hopper kernels. The [Dockerfile](image/Dockerfile) lists the image
+contents and exclusions.
+
+The Inkling 2 Small recipes also need SGLang support for the model, which the reference's SGLang
+(the `sglang-miles` branch) lacks: the miles change that added Inkling 2 Small notes that the SGLang
+support follows. Until it does, the build applies the cookbook's SGLang patch
+([`image/sglang.lock.json`](image/sglang.lock.json) names the commit it applies to and its sha256):
+
+- SGLang main up to the Inkling 2 Small merge (sgl-project/sglang#50186), merged into `sglang-miles`;
+- main's Inkling 2 model and kernels and the Inkling 2 LoRA layers of the open SGLang PR #53710,
+  wired into `sglang-miles`' member-by-member LoRA loading;
+- from the SGLang in miles' Inkling 2 Small release image: the six-member attention LoRA table,
+  the routed-expert capture that rollout routing replay needs, the memory-saver regions colocated
+  training needs, and the chat renderer miles imports (`sglang.srt.parser.inkling2`);
+- the cookbook's own, for H100s (where the experts run on Hopper's Marlin kernels): expert LoRA on
+  that path, through #53710's LoRA kernels reading Marlin's rows in their token order, and online
+  expert updates repacked into Marlin's buffers in place.
+
+The patch changes Python only, so the reference's compiled extensions stay valid. It passes the
+reference's SGLang and miles CPU tests for the LoRA and Inkling paths. Before a run in a new
+workspace, check the Hopper code on one H100 without the model
+([Check Inkling 2 on Hopper](diagnostics/README.md#check-inkling-2-on-hopper)), then one engine on
+one node ([Check Inkling 2 serving](diagnostics/README.md#check-inkling-2-serving-on-one-node)).
+`verify_image.py` fails the build if the image does not serve the model. On an image without it, the
+recipes' `stage_model` and `train` stop before they download or copy anything. A new reference needs
+the patch rebuilt against its `sglang-miles` commit, and the patch goes once `sglang-miles` serves
+Inkling 2. On B300s the model's NVFP4 experts also run on FlashInfer's TRT-LLM MoE kernels. The image
+leaves those kernels out with every other prebuilt FlashInfer kernel, because they would put it over
+the size limit: FlashInfer downloads the cubins on first use. H100s run the experts on Marlin instead.
 
 OfficeQA additionally uses `bm25s`, `databricks-sdk`, and bubblewrap. Optional features such as
 MSCCL++ all-reduce, some NVSHMEM bootstraps, and video decoding are not supported by this image.

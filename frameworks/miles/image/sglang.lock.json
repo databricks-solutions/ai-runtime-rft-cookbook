@@ -1,0 +1,28 @@
+{
+  "repository": "sgl-project/sglang",
+  "branch": "sglang-miles",
+  "commit": "486f3f51860944fb9db3a69c2a5c27d964793fd4",
+  "patch": "sglang-inkling2.patch",
+  "patch_sha256": "5020f96eb1e0d054360f538b8783262b61c90e927dd0a2f9e910fb1469fa3e14",
+  "why": "the reference's SGLang (the sglang-miles commit above) serves no Inkling 2, which the miles recipes need. The patch changes Python only (python/sglang, python/pyproject.toml), so the reference's compiled extensions stay valid",
+  "patch_sources": [
+    {
+      "what": "SGLang main up to Inkling-2-Small's merge, merged into sglang-miles",
+      "pull_request": "sgl-project/sglang#50186",
+      "commit": "6515ac29d3c2206ec4a9b54c40e6b2b25c3a43a3"
+    },
+    {
+      "what": "main's Inkling 2 model, kernels and parsers as of PR #53710's base, and that PR's Inkling 2 LoRA layers (routed and shared-outer expert LoRA), wired into sglang-miles' per-member LoRA loading",
+      "pull_request": "sgl-project/sglang#53710 (open)",
+      "commit": "4625c4486274e6dc046d42e0510d9dfaf5580b40",
+      "base": "110bc20ebc60947cd963dde7af171c6273ae83e9"
+    },
+    {
+      "what": "from the SGLang in miles' Inkling 2 Small release image: the 6-member qkvr LoRA table, routing-replay capture, the memory-saver regions colocated RL needs, and the Inkling 2 renderer miles imports (sglang.srt.parser.inkling2)",
+      "image": "radixark/miles:inkling-2-small@sha256:a2e3c49d5a266d9374d67ca4b706767b7bdf7d798958dd51520f61c29597e9a5"
+    },
+    {
+      "what": "the cookbook's: Hopper (H100) expert LoRA on the Marlin path, through the routed LoRA kernels in source order; online expert updates repacked into Marlin's buffers in place; and the routed-expert LoRA targets of experts outside FusedMoE (Inkling 2's), which sglang-miles' target normalization missed, so the engines allocated no expert LoRA buffers"
+    }
+  ]
+}

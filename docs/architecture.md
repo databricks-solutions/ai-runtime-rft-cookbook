@@ -27,8 +27,9 @@ and log-probabilities. The adapters record enough information to link a scored e
 sample used for training.
 
 Task code does not import an RL framework. Framework-specific code lives under `frameworks/`.
-Adapters use upstream extension points; image patches are kept small, pinned, and documented
-with a condition for removal.
+Adapters use upstream extension points; image patches are pinned and documented with a condition
+for removal. The exception is the miles image's SGLang patch for Inkling 2 Small, which carries code
+from upstream SGLang and miles' release image; it goes once miles' SGLang branch serves the model.
 
 ## Tasks
 
