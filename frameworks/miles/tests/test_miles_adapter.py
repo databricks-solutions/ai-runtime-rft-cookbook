@@ -535,6 +535,127 @@ def test_the_agent_function_runs_and_scores_one_episode(tmp_path, monkeypatch):
     assert asyncio.run(reward.reward(None, [sample, SimpleNamespace(metadata={}, index=1)])) == [1.0, None]
 
 
+IN_TRAIN = ["eval={in_train: true, samples: 1, temperature: 1.0, top_p: 1.0, top_k: -1}",
+            "stages=[prep, stage_model, train, compare]"]
+
+
+def test_an_in_training_evaluation_runs_on_the_training_engines_and_plans_as_the_eval_stages(tmp_path):
+    """eval.in_train: miles' eval flags (the eval rows before the first update and after the last, sampled as the
+    recipe's eval), and the train stage's eval prompts and plans: both evaluations on a fresh start; on a resume
+    the last only, keeping the first one's episodes and setting aside an earlier attempt at the last."""
+    from rft_cookbook.data import write_rows
+    from rft_miles import launch
+
+    out = resolve_run(INKLING[0], site=SITE, run_id="ink-eval-01", overrides=IN_TRAIN, out=tmp_path / "run")
+    recipe, paths = launch._load(out)
+    extra, steps = json.loads((out / "miles.json").read_text())["extra_args"], int(recipe["train"]["num_rollout"])
+    at = extra.index("--eval-prompt-data")
+    assert extra[at + 1: at + 3] == ["math", paths["eval_prompts"]]
+    flags = _flags(extra)
+    assert (flags["--eval-interval"], flags["--n-samples-per-eval-prompt"]) == (str(steps), "1")
+    assert (flags["--eval-temperature"], flags["--eval-top-p"], flags["--eval-top-k"]) == ("1.0", "1.0", "-1")
+    # an eval episode has the training episode's budget
+    assert int(flags["--eval-max-response-len"]) == int(flags["--max-seq-len"]) - recipe["data"]["max_prompt_tokens"]
+
+    paths = {**paths, **{key: str(tmp_path / name) for key, name in (
+        ("agent_config", "agent.json"), ("prompts", "prompts.jsonl"), ("eval_prompts", "eval_prompts.jsonl"),
+        ("train_rows", "train.jsonl"), ("eval_rows", "eval.jsonl"), ("eval_dir", "eval"), ("episodes", "episodes"),
+        ("abort_file", "abort"))}}
+
+    def row(i, split):
+        return {"id": f"q{i}", "split": split, "messages": [{"role": "user", "content": f"What is {i}+{i}?"}],
+                "ground_truth": str(2 * i), "metadata": {}}
+
+    write_rows(tmp_path / "train.jsonl", [row(1, "train")])
+    write_rows(tmp_path / "eval.jsonl", [row(2, "heldout"), row(3, "probe")])
+    launch._agent_inputs(recipe, paths)
+    labels = ["baseline", f"step_{steps}"]
+    assert [e["label"] for e in json.loads((tmp_path / "agent.json").read_text())["evaluations"]] == labels
+    prompts = [json.loads(line) for line in (tmp_path / "eval_prompts.jsonl").read_text().splitlines()]
+    assert [p["metadata"][agent.ROW_KEY]["id"] for p in prompts] == ["q2", "q3"]
+    assert all(p["metadata"][agent.EVAL_KEY] is True for p in prompts)
+    plans = [json.loads((tmp_path / "eval" / label / "plan.json").read_text()) for label in labels]
+    assert plans[0]["ids"] == ["q2", "q3"] and plans[0]["samples"] == 1
+    # the pair compare_runs accepts: the same plan but for the checkpoint
+    assert {k: v for k, v in plans[0].items() if k != "model"} == {k: v for k, v in plans[1].items() if k != "model"}
+    assert plans[0]["model"]["checkpoint"] is None
+    assert plans[1]["model"]["checkpoint"] == f"ink-eval-01/iter_{steps - 1:07d}"   # the save after update n
+
+    for label in labels:   # an earlier attempt's episodes
+        (tmp_path / "eval" / label / "episodes").mkdir()
+        (tmp_path / "eval" / label / "episodes" / "eval-a-00001.jsonl").write_text("{}\n")
+    launch._agent_inputs(recipe, paths, resumed=True)
+    assert [e["label"] for e in json.loads((tmp_path / "agent.json").read_text())["evaluations"]] == labels[1:]
+    assert (tmp_path / "eval" / "baseline" / "episodes" / "eval-a-00001.jsonl").exists()
+    assert not list((tmp_path / "eval" / labels[1] / "episodes").glob("*.jsonl"))
+    assert list((tmp_path / "eval" / labels[1] / "attempts").glob("*/episodes/eval-a-00001.jsonl"))
+
+
+@pytest.mark.parametrize("overrides,message", [(["eval.baseline_run=other"], "leave eval.baseline_run unset"),
+                                               (["stages=[prep, stage_model, train, eval, compare]"],
+                                                "drop eval from stages"),
+                                               (["eval.samples=2"], "eval.samples: 1"),
+                                               (["eval.top_p=null"], "needs eval.top_p")])
+def test_an_in_training_evaluation_is_checked(tmp_path, overrides, message):
+    with pytest.raises(ValueError, match=message):
+        resolve_run(INKLING[0], site=SITE, run_id="ink-eval-02", overrides=IN_TRAIN + overrides, out=tmp_path / "run")
+
+
+def test_in_training_evaluations_write_the_eval_stages_evidence_in_order(tmp_path, monkeypatch):
+    """eval.in_train: miles scores each eval question once before the first update and once after the last, and
+    tells the agent neither which; a question's first episode goes to the first evaluation, its second to the
+    second, each named as the eval stages name theirs (<question>_<sample>, sample 0). A third is refused, and a
+    resumed run, whose train stage lists the last evaluation only, writes there from its first episode."""
+    from rft_cookbook.evidence.sink import read_episodes
+
+    class ScriptedClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def complete(self, messages, tools, max_tokens):
+            return ChatTurn(text="</think>\n\nThe sum is \\boxed{4}.")
+
+    monkeypatch.setattr(agent, "OpenAIChatClient", ScriptedClient)
+    monkeypatch.setattr(agent, "TemplateCounter", lambda tokenizer, kwargs: ByteCounter())
+    import transformers
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", staticmethod(lambda path: object()))
+    monkeypatch.setattr(agent, "_GUARD", [])
+    monkeypatch.setattr(agent, "_EVAL_BEGUN", {})
+    agent._setup.cache_clear()
+    evaluations = [{"label": "baseline", "model": {"id": "m", "revision": "r", "checkpoint": None}},
+                   {"label": "step_3", "model": {"id": "m", "revision": "r", "checkpoint": "run/iter_0000002"}}]
+
+    def metadata(name, running):
+        config = tmp_path / f"{name}.json"
+        config.write_text(json.dumps({"task": "math", "budgets": {"max_turns": 2}, "resources": None,
+                                      "tokenizer": "tok", "episode_dir": str(tmp_path / name / "episodes"),
+                                      "model": {"id": "m", "revision": "r"},
+                                      "tool_parser": "glm47", "served_model": "model", "request_timeout_s": 60,
+                                      "evaluations": running, "eval_dir": str(tmp_path / name / "eval")}))
+        row = {"id": "q1", "split": "heldout", "messages": [{"role": "user", "content": "What is 2+2?"}],
+               "ground_truth": "4", "metadata": {}}
+        return {agent.ROW_KEY: row, agent.CONFIG_KEY: str(config), agent.EVAL_KEY: True}
+
+    def written(name, label):
+        records, damaged = read_episodes(tmp_path / name / "eval" / label / "episodes")
+        assert not damaged
+        return [(r.question_id, r.sample_index, r.episode_id, r.model, r.score.value) for r in records]
+
+    fresh = metadata("fresh", evaluations)
+    for _ in evaluations:
+        assert asyncio.run(agent.run("http://router/sessions/s", None, {}, fresh))[agent.REWARD_KEY] == 1.0
+    for evaluation in evaluations:   # flushed as each episode ends: the last ones come just before miles exits
+        assert written("fresh", evaluation["label"]) == [("q1", 0, "q1_0", evaluation["model"], 1.0)]
+    with pytest.raises(RuntimeError, match="began 3 times"):
+        asyncio.run(agent.run("http://router/sessions/s", None, {}, fresh))
+    assert not (tmp_path / "fresh" / "episodes").exists()   # no training episode among them
+
+    agent._EVAL_BEGUN.clear()   # a new rollout process
+    asyncio.run(agent.run("http://router/sessions/s", None, {}, metadata("resumed", evaluations[1:])))
+    assert written("resumed", "step_3") == [("q1", 0, "q1_0", evaluations[1]["model"], 1.0)]
+    assert not (tmp_path / "resumed" / "eval" / "baseline").exists()
+
+
 def _strict(stored, new):
     """miles' strict_message_matches (message_matcher_hub), for a test without miles installed."""
     def value(message, key):
@@ -756,7 +877,7 @@ def test_on_several_nodes_node_0_runs_miles_on_the_cluster_and_the_others_join(t
     recipe, paths = launch._load(out)
     calls = []
     monkeypatch.setattr(launch, "_copy_dir", lambda source, target: calls.append(("copy", target)))
-    monkeypatch.setattr(launch, "_agent_inputs", lambda recipe, paths: 7)
+    monkeypatch.setattr(launch, "_agent_inputs", lambda recipe, paths, **_: 7)
     monkeypatch.setattr(launch, "_run_miles", lambda *args: calls.append(("miles", os.environ.get("MILES_SCRIPT_EXTERNAL_RAY"))))
     monkeypatch.setattr(cluster, "run_head", lambda nodes, gpus, rendezvous, body: (calls.append(("head", gpus)), body()))
     monkeypatch.setattr(cluster, "run_worker", lambda nodes, gpus, rendezvous: calls.append(("worker", nodes.rank)))

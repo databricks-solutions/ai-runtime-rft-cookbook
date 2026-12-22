@@ -4,7 +4,9 @@
 # (context parallelism), so the 12,288-token context is 4 x 3,072 tokens. A search that needs more than this
 # context is cut short and gets no reward.
 extends: agentic/miles
+description: Agentic search on miles, Inkling 2 Small LoRA, 4 nodes of 8 H100s, 12k context, evaluated in training.
 task: search
+stages: [prep, stage_model, train, compare]
 
 model:
   id: thinkingmachines/Inkling-2-Small
@@ -27,6 +29,13 @@ data:
 agent:                                # the task's budgets, within the context below
   max_response_tokens: 10240          # with the 2,048-token prompt: a 12,288-token context
 
+eval:                          # as recipes/search/verl/qwen3.6-35b-a3b_h100x16 samples its evaluation
+  in_train: true               # vLLM cannot serve the model: the eval rows are scored during training
+  samples: 1
+  temperature: 1.0
+  top_p: 1.0
+  top_k: -1
+  probe_splits: [probe]        # training questions evaluated on purpose, reported apart
 
 train:
   num_rollout: 20

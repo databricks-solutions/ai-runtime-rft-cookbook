@@ -44,7 +44,10 @@ ROW_KEY = "rft_row"
 CONFIG_KEY = "rft_config"
 REWARD_KEY = "rft_reward"
 ATTESTATION_DIR_KEY = "rft_attestation_dir"
+# an eval prompt (eval.in_train): miles scores it in training, its evidence beside the eval stages'
+EVAL_KEY = "rft_eval"
 _GUARD: list[ExclusionGuard] = []   # one per process: every episode runs in it (inline)
+_EVAL_BEGUN: dict[str, int] = {}    # eval questions begun in this process, and how many times
 
 
 @lru_cache(maxsize=4)
@@ -71,16 +74,37 @@ async def run(base_url: str, prompt: Any, request_kwargs: dict[str, Any], metada
         raise
 
 
+def _evaluation(config: dict[str, Any], question_id: str) -> dict[str, Any]:
+    """The in-training evaluation of an eval episode: a question's n-th episode belongs to the n-th evaluation."""
+    # miles names neither the evaluation nor the weight version, but scores each eval question once per
+    # evaluation (eval.samples is 1). The train stage lists the evaluations (`evaluations`): both on a fresh
+    # start, only the last on a resume (rft_miles.launch). A question counts when its episode begins.
+    evaluations = config["evaluations"]
+    begun = _EVAL_BEGUN.get(question_id, 0)
+    _EVAL_BEGUN[question_id] = begun + 1
+    if begun >= len(evaluations):
+        raise RuntimeError(f"eval question {question_id} began {begun + 1} times; the run evaluates "
+                           f"{len(evaluations)} times")
+    return evaluations[begun]
+
+
 async def _episode(base_url: str, request_kwargs: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
     config, task, counter, sink = _setup(metadata[CONFIG_KEY])
     row = metadata[ROW_KEY]
+    evaluation = _evaluation(config, row["id"]) if metadata.get(EVAL_KEY) else None
+    if evaluation is not None:   # the eval stages' evidence: one episode per question, named as theirs
+        # written as each episode ends: the last evaluation's last episodes come just before miles exits
+        sink = shared_sink(f"{config['eval_dir']}/{evaluation['label']}/episodes", prefix="eval", flush_every=1)
     # every sampling field is sent, so no server default (a model's generation_config.json) applies
     top_k = request_kwargs.get("top_k")
     client = OpenAIChatClient(base_url=f"{base_url}/v1", model=config["served_model"],
                               temperature=float(request_kwargs.get("temperature", 1.0)),
                               top_p=float(request_kwargs.get("top_p", 1.0)), top_k=-1 if top_k is None else int(top_k),
                               seed=request_kwargs.get("seed"), timeout_s=float(config["request_timeout_s"]))
-    record = await run_episode(task, client, row, counter=counter, model=config["model"],
+    record = await run_episode(task, client, row, counter=counter,
+                               model=evaluation["model"] if evaluation else config["model"],
+                               sample_index=0 if evaluation else None,
+                               episode_id=f"{row['id']}_0" if evaluation else None,
                                settings={"driver": "miles", "parser": config["tool_parser"]})
     if record.status == "ok":   # a failed episode is never scored
         await _guard(config).score(task.scorer, record, row["ground_truth"], row.get("metadata"))

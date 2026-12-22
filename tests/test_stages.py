@@ -82,6 +82,30 @@ def test_compare_preserves_the_record_and_exits_unsuccessfully_for_failed_qualif
     assert (tmp_path / "comparison.json").is_file()
 
 
+@pytest.mark.parametrize("comparable", [True, False])
+def test_an_in_training_evaluation_is_compared_without_an_export(tmp_path, monkeypatch, comparable):
+    """eval.in_train (miles): the train stage evaluated the starting weights and the last update's; compare pairs
+    them at train.num_rollout, writes no qualification record (it qualifies an exported checkpoint) and fails a
+    pair that is not comparable."""
+    from rft_cookbook.evidence import report
+
+    paths = {"run_dir": str(tmp_path), "eval_dir": str(tmp_path / "eval"),
+             "baseline_dir": str(tmp_path / "eval" / "baseline"), "train_rows": "train.jsonl"}
+    summary = {"comparable": comparable, "mismatched_settings": [], "incomplete": [] if comparable else ["trained"]}
+    seen = []
+    monkeypatch.setattr(report, "compare_runs",
+                        lambda base, trained, **_: seen.append((base, trained)) or {"summary": summary})
+    monkeypatch.setattr(stages, "_exported", lambda _: pytest.fail("an in-training evaluation has no export"))
+    recipe = {"name": "toy", "eval": {"in_train": True}, "train": {"num_rollout": 20}}
+    if comparable:
+        stages.compare(recipe, paths, None)
+    else:
+        with pytest.raises(SystemExit, match="not comparable: trained"):
+            stages.compare(recipe, paths, None)
+    assert seen == [(paths["baseline_dir"], f"{paths['eval_dir']}/step_20")]
+    assert (tmp_path / "comparison.json").is_file() and not (tmp_path / "qualification.json").exists()
+
+
 def test_data_preparation_is_the_tasks_own_and_runs_once(monkeypatch, tmp_path):
     from rft_cookbook.data import MANIFEST
     from rft_cookbook.tasks.search import data

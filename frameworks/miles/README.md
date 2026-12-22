@@ -75,8 +75,14 @@ the size limit: FlashInfer downloads the cubins on first use. H100s run the expe
 OfficeQA additionally uses `bm25s`, `databricks-sdk`, and bubblewrap. Optional features such as
 MSCCL++ all-reduce, some NVSHMEM bootstraps, and video decoding are not supported by this image.
 
-You also need the [verl image](../verl/README.md#building-the-image) for evaluation. All recipes
-use the same vLLM evaluation harness, regardless of which framework trained the model.
+You also need the [verl image](../verl/README.md#building-the-image) for evaluation. Recipes
+evaluate with the same vLLM harness, whichever framework trained the model. A recipe whose model vLLM
+cannot serve, such as Inkling 2 Small with its adapters, can instead evaluate during training
+(`eval.in_train`):
+- miles scores the eval rows on the training engines before the first update (the starting
+  weights) and after the last;
+- the agent writes each episode where the eval stages would;
+- `compare` pairs the two runs, with no exported checkpoint and no qualification record.
 
 ## How the adapter works
 

@@ -48,6 +48,7 @@ documents. See [results and evaluation details](docs/records/README.md).
 | [OfficeQA · full GLM-5.3-Flash · miles](recipes/officeqa/miles/glm-5.3-flash_b300x64/recipe.yaml) | 64 B300 | Experimental: fails during the first training update. |
 | [Math · Inkling 2 Small LoRA · miles](recipes/math/miles/inkling-2-small_h100x32/recipe.yaml) | 32 H100 | Training and adapter publication tested; no held-out quality result. |
 | [OfficeQA · Inkling 2 Small LoRA · miles](recipes/officeqa/miles/inkling-2-small_h100x64/recipe.yaml) | 64 H100 | Experimental: training and adapter publication tested at the task's 98,304-token context, each trajectory split over 32 GPUs (context parallelism); no held-out quality result. |
+| [Agentic search · Inkling 2 Small LoRA · miles](recipes/search/miles/inkling-2-small_h100x32/recipe.yaml) | 32 H100 | Experimental: training, held-out evaluation during training and its comparison tested; each trajectory is split over 4 GPUs (context parallelism). |
 | [Agentic search · Inkling 2 Small LoRA · miles](recipes/search/miles/inkling-2-small_h100x64/recipe.yaml) | 64 H100 | Experimental: each trajectory is split over 4 GPUs (context parallelism). Training and adapter publication tested; no held-out quality result. |
 | [OfficeQA · Qwen3.5-35B-A3B · verl](recipes/officeqa/verl/qwen3.5-35b-a3b_h100x16/recipe.yaml) | 16 H100 | Historical recipe, superseded by Qwen3.6. |
 

@@ -36,8 +36,7 @@ import yaml
 from rft_cookbook.air.stages import (baseline_eval, calibrate, compare, eval_, export, prepare_data, run_until_abort,
                                      stage_judge, start_resources, task_resources, write_receipt)
 from rft_cookbook.checkpoints import CheckpointStore
-from rft_miles.agent import CONFIG_KEY, ROW_KEY
-from rft_miles.render import GPUS_PER_NODE, launcher_path
+from rft_miles.agent import CONFIG_KEY, EVAL_KEY, ROW_KEY
 from rft_miles.checkpoint import ADAPTER, ROLLOUT_STATE, write_store_target
 from rft_miles.render import GPUS_PER_NODE, checkpoint_location, launcher_path, lora_rank
 
@@ -171,13 +170,18 @@ def _convert(recipe, paths, out: Path, gpus: int, num_nodes: int) -> None:
         multinode=num_nodes > 1, num_nodes=num_nodes)
 
 
-def _agent_inputs(recipe, paths) -> int:
+def _agent_inputs(recipe, paths, *, resumed: bool = False) -> int:
     """The run's agent settings and prompt rows (node-local: one node, read by the rollout process)."""
     from rft_cookbook.agent.harness import initial_messages
     from rft_cookbook.tasks import load_task
 
     model = recipe["model"]
+    evaluations = _in_train_evaluations(recipe, paths)
+    # a resumed run does not evaluate its starting weights again: it runs the last evaluation only
+    running = (evaluations[1:] if resumed else evaluations) if evaluations else None
     _write(paths["agent_config"], {
+        # eval.in_train: the evaluations miles runs in this process, in order, and where their evidence goes
+        "evaluations": running, "eval_dir": paths["eval_dir"],
         # one rollout process runs every episode (inline): the judge's concurrency is the run's
         "task": recipe["task"], "budgets": dict(recipe.get("agent") or {}), "resources": task_resources(recipe, paths),
         "abort_file": paths["abort_file"],
@@ -193,7 +197,65 @@ def _agent_inputs(recipe, paths) -> int:
         for row in rows:
             out.write(json.dumps({"prompt": initial_messages(task, row), "label": row["ground_truth"],
                                   "metadata": {ROW_KEY: row, CONFIG_KEY: paths["agent_config"]}}) + "\n")
+    if evaluations:
+        _eval_inputs(recipe, paths, task, evaluations, running)
     return len(rows)
+
+
+def _in_train_evaluations(recipe, paths) -> list[dict] | None:
+    """eval.in_train: miles evaluates before the first update and after the last. Each evaluation's label and
+    model identity are the eval stages' (baseline; step_<n> naming the run's published checkpoint of that step)."""
+    if not (recipe.get("eval") or {}).get("in_train"):
+        return None
+    model, steps = recipe["model"], int(recipe["train"]["num_rollout"])
+    base = {"id": model["id"], "revision": model["revision"]}
+    # miles publishes the save after update n as iter_<n - 1>, the rollout it trained on
+    return [{"label": "baseline", "model": {**base, "checkpoint": None}},
+            {"label": f"step_{steps}", "model": {**base, "checkpoint": f"{paths['run_id']}/iter_{steps - 1:07d}"}}]
+
+
+def _eval_inputs(recipe, paths, task, evaluations, running) -> None:
+    """The eval rows as miles' eval prompts, and on node 0 each evaluation's plan, in the layout the eval
+    stages write (rft_cookbook.eval.run): compare pairs the two as it pairs those. A plan already there must be
+    the same one. An evaluation this process runs (`running`) starts without an earlier attempt's episodes,
+    which move aside as the eval stages move theirs; one it does not run keeps them."""
+    from rft_cookbook.agent.harness import initial_messages
+    from rft_cookbook.data import file_sha256, read_rows
+
+    rows = list(read_rows(Path(paths["eval_rows"])))
+    with open(paths["eval_prompts"], "w") as out:
+        for row in rows:
+            out.write(json.dumps({"prompt": initial_messages(task, row), "label": row["ground_truth"],
+                                  "metadata": {ROW_KEY: row, CONFIG_KEY: paths["agent_config"],
+                                               EVAL_KEY: True}}) + "\n")
+    if os.environ.get("NODE_RANK", "0") != "0":   # a file on the volume takes one writer
+        return
+    ev, model = recipe["eval"], recipe["model"]
+    for evaluation in evaluations:
+        plan = {"task": task.name, "task_version": task.version, "rows": paths["eval_rows"],
+                "rows_sha256": file_sha256(Path(paths["eval_rows"])), "samples": int(ev["samples"]),
+                "ids": [r["id"] for r in rows], "model": evaluation["model"],
+                "sampling": {"temperature": float(ev["temperature"]), "top_p": float(ev["top_p"]),
+                             "top_k": int(ev.get("top_k", -1)), "seed": None, "seeds": "the training engines' own"},
+                "serving": {"engine": "sglang, in training (miles --eval-interval)",
+                            "tool_parser": model["tool_parser"],
+                            "reasoning_parser": model.get("reasoning_parser"),
+                            "chat_template_kwargs": model.get("chat_template_kwargs") or {}},
+                "schema_view": "full", "settings": task.settings()}
+        out_dir = Path(paths["eval_dir"]) / evaluation["label"]
+        existing = out_dir / "plan.json"
+        if existing.exists() and json.loads(existing.read_text()) != plan:
+            raise SystemExit(f"{out_dir} holds a different evaluation plan")
+        chunks = sorted((out_dir / "episodes").glob("*.jsonl"))
+        if evaluation in running and chunks:
+            archive = out_dir / "attempts" / str(time.time_ns())
+            (archive / "episodes").mkdir(parents=True)
+            for chunk in chunks:   # file by file: the volume renames files, not every directory operation
+                chunk.rename(archive / "episodes" / chunk.name)
+            print(f"[train] moved {len(chunks)} episode files of an earlier {evaluation['label']} attempt to {archive}",
+                  flush=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        existing.write_text(json.dumps(plan, indent=1, sort_keys=True))
 
 
 def _add_processor_files(recipe, paths) -> None:
@@ -233,7 +295,7 @@ def train(recipe, paths, rendered) -> None:
     _copy_dir(paths["model_dir"], paths["local_hf"])
     _add_processor_files(recipe, paths)
     _copy_dir(paths["megatron_dir"], paths["local_megatron"])
-    rows = _agent_inputs(recipe, paths)
+    rows = _agent_inputs(recipe, paths, resumed=latest is not None)
     # every rank loads its own adapter shards from its node's disk: each node restores the whole bundle
     adapter = _restore_adapter(store, latest, paths) if lora_rank(recipe) and latest is not None else None
     resources = task_resources(recipe, paths)

@@ -172,11 +172,20 @@ def compare(recipe, paths, rendered) -> None:
     from rft_cookbook.evidence.report import compare_runs
     from rft_cookbook.recipe import load_recipe, recipes_root
 
-    exported = _exported(paths)
-    report = compare_runs(paths["baseline_dir"], f"{paths['eval_dir']}/step_{exported['step']}",
+    # eval.in_train (miles): the train stage evaluated the starting weights and the last update's, with no export
+    in_train = bool(recipe["eval"].get("in_train"))
+    step = int(recipe["train"]["num_rollout"]) if in_train else _exported(paths)["step"]
+    report = compare_runs(paths["baseline_dir"], f"{paths['eval_dir']}/step_{step}",
                           train_rows=paths["train_rows"], probe_splits=tuple(recipe["eval"].get("probe_splits") or ()))
     _write(Path(paths["run_dir"]) / "comparison.json", report)
     print(json.dumps(report["summary"], indent=1))
+    if in_train:
+        if not report["summary"]["comparable"]:
+            raise SystemExit("[compare] the two in-training evaluations are not comparable: "
+                             + ", ".join(report["summary"]["mismatched_settings"] + report["summary"]["incomplete"]))
+        # the record qualifies an exported checkpoint evaluated on its own (export, eval), which this run has not
+        print("[compare] eval.in_train: no qualification record; comparison.json pairs the two evaluations")
+        return
     root = recipes_root()
     record = qualification.record(recipe, paths, report, checked_in=load_recipe(recipe["name"], root=root),
                                   code_root=root.parent)

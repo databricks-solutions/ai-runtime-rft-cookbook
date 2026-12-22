@@ -113,6 +113,17 @@ def check(recipe: dict[str, Any]) -> None:
                          "adapter directory by swapping a symlink")
     if lora_rank(recipe) and train.get("save_hf"):
         raise ValueError("train.save_hf exports full Hugging Face weights; a LoRA run saves adapters only")
+    ev = recipe.get("eval") or {}
+    if ev.get("in_train"):
+        if ev.get("baseline_run"):
+            raise ValueError("eval.in_train evaluates this run's own starting weights as the baseline: leave "
+                             "eval.baseline_run unset")
+        if clash := sorted({"baseline_eval", "export", "eval"} & set(recipe["stages"])):
+            raise ValueError(f"eval.in_train evaluates inside the train stage: drop {', '.join(clash)} from stages")
+        if missing := [key for key in ("samples", "temperature", "top_p") if ev.get(key) is None]:
+            raise ValueError("eval.in_train needs " + ", ".join(f"eval.{key}" for key in missing))
+        if int(ev["samples"]) != 1:   # rft_miles.agent tells the two evaluations apart by a question's episodes
+            raise ValueError("eval.in_train takes eval.samples: 1; miles hands the agent no sample index")
 
 
 # recipe train settings -> miles flags; a setting the recipe leaves null keeps the launcher's value
@@ -167,6 +178,15 @@ def miles_args(recipe: dict[str, Any], paths: dict[str, Any], task=None) -> list
         # assembles its samples, as verl's response_length cuts it (rft_miles.attest drops a cut answer)
         args += ["--rollout-max-prompt-len", str(prompt),
                  "--max-seq-len", str(prompt + task.budgets.max_response_tokens)]
+    ev = recipe.get("eval") or {}
+    if ev.get("in_train") and task is not None:
+        # miles scores the eval rows on the training engines before the first update (the starting weights:
+        # the base model, or a LoRA recipe's zero adapter on it) and after the last; the agent writes each
+        # episode where the eval stages would (rft_miles.agent), and compare pairs the two
+        args += ["--eval-interval", str(t["num_rollout"]), "--eval-prompt-data", recipe["task"], paths["eval_prompts"],
+                 "--n-samples-per-eval-prompt", str(ev["samples"]), "--eval-temperature", str(ev["temperature"]),
+                 "--eval-top-p", str(ev["top_p"]), "--eval-top-k", str(ev.get("top_k", -1)),
+                 "--eval-max-response-len", str(task.budgets.max_response_tokens)]
     return args + [str(a) for a in (recipe.get("rollout") or {}).get("extra_args") or []]
 
 
@@ -193,6 +213,7 @@ def resolve_run(ref: str, *, site: dict[str, Any], run_id: str, overrides: list[
         "abort_file": f"{paths['run_dir']}/train/{ABORT_FILE}",
         "miles_commit": LOCK["commit"],
         "prompts": f"{local}/train/prompts.jsonl",
+        "eval_prompts": f"{local}/train/eval_prompts.jsonl",   # eval.in_train: the eval rows miles scores
         "agent_config": f"{local}/train/agent.json",
         "task_version": task.version, "task_settings": task.settings(),
     })
