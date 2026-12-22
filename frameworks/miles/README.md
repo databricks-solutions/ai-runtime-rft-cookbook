@@ -13,7 +13,8 @@ the session server, which captures tokens and log-probabilities for training.
 - **GLM-5.3-Flash:** upstream model launchers, with training and serving on shared GPUs.
 - **Inkling 2 Small:** LoRA adapters on a frozen base, on 4 or 8 nodes of 8 H100s, with training
   and serving on shared GPUs. Each node's engine serves the release's NVFP4 / MXFP8 experts with
-  the BF16 adapters beside them, as upstream does.
+  the BF16 adapters beside them, as upstream does. [Inkling 2 Small](../../docs/models/inkling-2-small.md)
+  covers its requirements, recipes and settings.
 - **Multiple nodes:** one Ray cluster; every node has a local model copy and, where needed,
   a local tool service.
 

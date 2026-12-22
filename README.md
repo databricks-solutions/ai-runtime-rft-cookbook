@@ -52,6 +52,8 @@ documents. See [results and evaluation details](docs/records/README.md).
 | [Agentic search · Inkling 2 Small LoRA · miles](recipes/search/miles/inkling-2-small_h100x64/recipe.yaml) | 64 H100 | Experimental: each trajectory is split over 4 GPUs (context parallelism). Training and adapter publication tested; no held-out quality result. |
 | [OfficeQA · Qwen3.5-35B-A3B · verl](recipes/officeqa/verl/qwen3.5-35b-a3b_h100x16/recipe.yaml) | 16 H100 | Historical recipe, superseded by Qwen3.6. |
 
+[Inkling 2 Small](docs/models/inkling-2-small.md) covers that model's requirements, recipes and settings.
+
 **Known miles limitation:** AI Runtime can report a training job as failed during shutdown even
 after its checkpoint was published. The recent smoke test verifies the checkpoint and evaluation,
 not clean job termination. See the [miles limitations](frameworks/miles/README.md#known-limitations).
@@ -129,7 +131,7 @@ adapters, checkpoint handling, and how to add a task.
 | `src/rft_cookbook/` | Tasks, agent policy, tools, scoring, evaluation, and checkpoint storage |
 | `frameworks/` | Framework adapters, launchers, images, and adapter tests |
 | `recipes/` | Recipe settings and the AI Runtime job for each stage |
-| `docs/` | Usage, architecture, and published evaluation evidence |
+| `docs/` | Usage, architecture, model guides, and published evaluation evidence |
 | `tests/` | Framework-neutral tests |
 
 ## Help
