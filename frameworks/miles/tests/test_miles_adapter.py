@@ -235,7 +235,7 @@ INKLING = ("math/miles/inkling-2-small_h100x32", "officeqa/miles/inkling-2-small
 @pytest.mark.parametrize("ref,context,nodes,cp,backend", [(INKLING[0], "5120", "4", 1, None),
                                                           (INKLING[1], "98304", "8", 32, "fused_lm_head"),
                                                           (INKLING[2], "12288", "8", 4, None),
-                                                          (INKLING[3], "12288", "4", 4, "fused_lm_head")])
+                                                          (INKLING[3], "43008", "4", 16, "fused_lm_head")])
 def test_inkling_trains_lora_on_h100_nodes_and_saves_on_local_disk(tmp_path, ref, context, nodes, cp, backend):
     from rft_miles.render import launcher_path
 
@@ -261,7 +261,8 @@ def test_inkling_trains_lora_on_h100_nodes_and_saves_on_local_disk(tmp_path, ref
         assert int(flags["--context-parallel-size"]) == cp and flags["--allgather-cp"] is True
         # one trajectory a micro-batch (miles' budget: --max-tokens-per-gpu times the CP size), and an engine
         # context that holds it with room for one more turn
-        assert int(flags["--max-tokens-per-gpu"]) * cp == int(context) < int(flags["--sglang-context-length"])
+        assert int(context) <= int(flags["--max-tokens-per-gpu"]) * cp
+        assert int(flags["--sglang-context-length"]) == int(context) + 4096
         # a GPU holds 3,072 tokens of a trajectory, at any context
         assert flags["--max-tokens-per-gpu"] == "3072"
         # beside a GPU's FP32 logits, their log-softmax a chunk of rows at a time

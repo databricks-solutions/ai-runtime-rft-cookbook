@@ -1,10 +1,9 @@
 # Agentic search (MuSiQue) on miles: Inkling 2 Small LoRA on 4 nodes of 8 H100s, served as adapters.
-# Uses the verl recipe's task and Vector Search index (set RFT_VS_INDEX in site.env; rft_cookbook.tasks.search
-# describes the corpus and schema) and the math recipe's setup for the model. Each trajectory spans 4 GPUs
-# (context parallelism), so the 12,288-token context is 4 x 3,072 tokens. A search that needs more than this
-# context is cut short and gets no reward.
+# Uses the verl recipe's task, budgets and Vector Search index (set RFT_VS_INDEX in site.env;
+# rft_cookbook.tasks.search describes the corpus and schema) and the math recipe's setup for the model. Each
+# trajectory spans 16 GPUs (context parallelism), whose 16 x 3,072 tokens hold the task's 43,008-token context.
 extends: agentic/miles
-description: Agentic search on miles, Inkling 2 Small LoRA, 4 nodes of 8 H100s, 12k context, evaluated in training.
+description: Agentic search on miles, Inkling 2 Small LoRA, 4 nodes of 8 H100s, 43k context, evaluated in training.
 task: search
 stages: [prep, stage_model, train, compare]
 
@@ -26,8 +25,8 @@ model:
 data:
   max_prompt_tokens: 2048             # the search recipes' data: one prepared copy serves them all
 
-agent:                                # the task's budgets, within the context below
-  max_response_tokens: 10240          # with the 2,048-token prompt: a 12,288-token context
+agent:                                # the task's budgets (4,096 tokens per turn), with 16 turns, not 12
+  max_turns: 16
 
 eval:                          # as recipes/search/verl/qwen3.6-35b-a3b_h100x16 samples its evaluation
   in_train: true               # vLLM cannot serve the model: the eval rows are scored during training
@@ -39,7 +38,7 @@ eval:                          # as recipes/search/verl/qwen3.6-35b-a3b_h100x16 
 
 train:
   num_rollout: 20
-  rollout_batch_size: 8        # an update's 64 samples over 8 data-parallel groups of 4 GPUs
+  rollout_batch_size: 8        # an update's 64 samples over 2 data-parallel groups of 16 GPUs
   n_samples_per_prompt: 8      # upstream's GRPO group for this model
   lr: 5.0e-5                   # upstream's validated LoRA learning rate
   lora_rank: 32
@@ -50,10 +49,10 @@ rollout:
   extra_args:
     # The engine's context holds a whole trajectory, with room for one more turn.
     - --sglang-context-length
-    - "16384"
-    # Each trajectory over 4 GPUs in miles' all-gather layout (Inkling 2 rejects the zigzag one): one per micro-batch.
+    - "47104"
+    # Each trajectory over 16 GPUs in miles' all-gather layout (Inkling 2 rejects the zigzag one): one per micro-batch.
     - --context-parallel-size
-    - "4"
+    - "16"
     - --allgather-cp
     - --max-tokens-per-gpu
     - "3072"
