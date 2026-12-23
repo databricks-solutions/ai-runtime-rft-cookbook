@@ -436,12 +436,13 @@ def test_a_multi_node_lora_save_is_published_from_every_node(tmp_path, monkeypat
     assert (store_root / "rollout" / "3" / "data_source" / "state.pt").is_file()
 
 
-def test_a_resumed_lora_run_restores_its_newest_adapter_beside_its_rollout_state(tmp_path, monkeypatch):
+@pytest.mark.parametrize("in_train", [False, True])
+def test_a_resumed_lora_run_restores_its_newest_adapter_beside_its_rollout_state(tmp_path, monkeypatch, in_train):
     from rft_miles import launch
 
     site = {"volume_root": str(tmp_path / "vol"), "local_root": str(tmp_path / "local")}
-    out = resolve_run(INKLING[0], site=site, run_id="ink-resume-01", overrides=["train.num_rollout=3"],
-                      out=tmp_path / "run")
+    overrides = ["train.num_rollout=3", *(IN_TRAIN if in_train else [])]
+    out = resolve_run(INKLING[0], site=site, run_id="ink-resume-01", overrides=overrides, out=tmp_path / "run")
     recipe, paths = launch._load(out)
     save = Path(paths["local_checkpoints"])
     checkpoint.write_store_target(save, paths["checkpoints"], hash_files=False)
@@ -465,6 +466,8 @@ def test_a_resumed_lora_run_restores_its_newest_adapter_beside_its_rollout_state
     assert (adapter / "training_state.json").is_file() and not adapter.is_symlink()
     assert (Path(paths["resume_dir"]) / "rollout" / "1" / "data_source" / "state.pt").is_file()
     assert store.latest().step == 3
+    # eval.in_train: the resumed run evaluates after its last update only, as its agent expects
+    assert ("--skip-eval-before-train" in extra) == in_train
 
 
 def test_a_model_the_images_sglang_lacks_stops_its_stages_before_anything_is_copied(tmp_path, monkeypatch):

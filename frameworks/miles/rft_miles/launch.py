@@ -177,7 +177,7 @@ def _agent_inputs(recipe, paths, *, resumed: bool = False) -> int:
 
     model = recipe["model"]
     evaluations = _in_train_evaluations(recipe, paths)
-    # a resumed run does not evaluate its starting weights again: it runs the last evaluation only
+    # a resumed run does not evaluate its starting weights again: it runs the last evaluation only (_run_miles)
     running = (evaluations[1:] if resumed else evaluations) if evaluations else None
     _write(paths["agent_config"], {
         # eval.in_train: the evaluations miles runs in this process, in order, and where their evidence goes
@@ -337,6 +337,9 @@ def _run_miles(recipe, paths, rendered, latest, total: int, rows: int, adapter: 
     extra = list(launcher["extra_args"])
     if adapter is not None:   # the frozen base loads as usual; the adapter resumes
         extra += ["--lora-adapter-path", adapter]
+    if latest is not None and (recipe.get("eval") or {}).get("in_train"):
+        # miles would evaluate the resumed weights first, and the agent would file that under the last evaluation
+        extra.append("--skip-eval-before-train")
     # the launcher is a one-command typer app: its options follow the script, with no command name
     command = [sys.executable, str(launcher_path(recipe, _src())), *launcher["options"],
                "--extra-args", shlex.join(extra)]
