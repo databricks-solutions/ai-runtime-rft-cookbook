@@ -278,18 +278,19 @@ def train(recipe, paths, rendered) -> None:
     from rft_cookbook.tools import service
 
     _check_sglang_serves(recipe, "train")
+    nodes = cluster.Nodes.from_env()
+    if nodes.count != int(recipe["compute"]["nodes"]):
+        raise SystemExit(f"the recipe trains on {recipe['compute']['nodes']} nodes, the job has {nodes.count}")
     store = CheckpointStore(paths["checkpoints"], hash_files=False)
     latest, total = store.latest(), int(recipe["train"]["num_rollout"])
-    store.set_retention((recipe.get("checkpoint") or {}).get("keep"))   # the save hook applies it
+    if nodes.rank == 0:   # a file on the volume takes one writer; the save hook applies it
+        store.set_retention((recipe.get("checkpoint") or {}).get("keep"))
     if latest is not None and latest.step >= total:
         print(f"[train] {latest.name} already reaches train.num_rollout; nothing to train")
         return
     if checkpoint_location(recipe) == "local":   # miles saves on this node; the save hook publishes each save
         write_store_target(paths["local_checkpoints"], paths["checkpoints"],
                            hash_files=bool((recipe.get("checkpoint") or {}).get("hash_files")))
-    nodes = cluster.Nodes.from_env()
-    if nodes.count != int(recipe["compute"]["nodes"]):
-        raise SystemExit(f"the recipe trains on {recipe['compute']['nodes']} nodes, the job has {nodes.count}")
     print(f"[train] node {nodes.rank}/{nodes.count}: {free_gb(paths['local_dir']):.0f} GiB free in {paths['local_dir']}",
           flush=True)
     _copy_dir(paths["model_dir"], paths["local_hf"])

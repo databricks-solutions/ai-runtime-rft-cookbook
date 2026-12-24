@@ -876,9 +876,10 @@ def test_on_several_nodes_node_0_runs_miles_on_the_cluster_and_the_others_join(t
     from rft_cookbook.air import cluster
     from rft_miles import launch
 
-    out = resolve_run(RECIPE, site={"volume_root": str(tmp_path / "vol")}, run_id="glm-full-02", overrides=[],
-                      out=tmp_path / "run")
+    out = resolve_run(RECIPE, site={"volume_root": str(tmp_path / "vol")}, run_id="glm-full-02",
+                      overrides=["checkpoint.keep=2"], out=tmp_path / "run")
     recipe, paths = launch._load(out)
+    retention = lambda: CheckpointStore(paths["checkpoints"]).retention()   # noqa: E731
     calls = []
     monkeypatch.setattr(launch, "_copy_dir", lambda source, target: calls.append(("copy", target)))
     monkeypatch.setattr(launch, "_agent_inputs", lambda recipe, paths, **_: 7)
@@ -894,10 +895,12 @@ def test_on_several_nodes_node_0_runs_miles_on_the_cluster_and_the_others_join(t
     monkeypatch.setenv("POD_RANK", "2")
     launch.train(recipe, paths, out)
     assert calls == [("copy", paths["local_hf"]), ("copy", paths["local_megatron"]), ("worker", 2)]
+    assert retention() is None   # every node runs the stage at once: node 0 alone writes to the volume
     calls.clear()
     monkeypatch.setenv("POD_RANK", "0")
     launch.train(recipe, paths, out)
     assert calls[-2:] == [("head", 8), ("miles", "1")]   # miles submits to the cookbook's Ray cluster
+    assert retention() == 2
 
 
 def test_a_model_copies_to_local_disk_whole_or_not_at_all(tmp_path, monkeypatch):
